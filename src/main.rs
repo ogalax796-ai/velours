@@ -420,11 +420,11 @@ impl App {
             if look::chip(ui, Rect::from_min_size(pos2(LEFT + 264.0, 566.0), vec2(WIDTH - 264.0, 38.0)), label, !busy, SAPPHIRE) {
                 create::start(self.shared.clone());
             }
+            // VB-Audio asks to be named where its drivers are installed, here and in the README.
+            let credit = "Installe les pilotes gratuits VB-CABLE (vb-cable.com) et Voicemeeter (voicemeeter.com), de VB-Audio : des « donationware », tous les dons sont bienvenus.";
+            let credit = ui.painter().layout(credit.into(), regular(13.0), INK.gamma_multiply(0.82), WIDTH - 24.0);
+            ui.painter().galley(pos2(LEFT, 632.0), credit, INK);
         }
-        // VB-Audio asks for this wherever its drivers are installed by another program.
-        let credit = "Ces deux appareils viennent de VB-CABLE (vb-cable.com) et de Voicemeeter (voicemeeter.com), de VB-Audio : des « donationware », tous les dons sont bienvenus.";
-        let credit = ui.painter().layout(credit.into(), regular(13.0), INK.gamma_multiply(0.82), WIDTH - 24.0);
-        ui.painter().galley(pos2(LEFT, 632.0), credit, INK);
     }
 
     /// The four volumes, always there whatever the page.
