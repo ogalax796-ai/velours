@@ -278,7 +278,7 @@ impl App {
         v.pitch = ((pitch - 0.5) * 24.0).round() / 2.0;
         moved |= Self::slide(ui, cell(5), hue, on, "« S » adoucis", &mut v.soft_s);
         moved |= Self::slide(ui, cell(6), hue, on, "Studio automatique", &mut v.studio);
-        moved |= Self::slide(ui, cell(7), hue, on, "Anti-bruit IA", &mut v.clean);
+        moved |= Self::slide(ui, cell(7), hue, on, "Anti-bruit et clavier", &mut v.clean);
         v.on |= moved;
     }
 
@@ -339,10 +339,11 @@ impl App {
         let (hue, e) = (EMERALD, &mut s.ear);
         let note = if e.on { "Tire le tissu vers le haut ou vers le bas pour régler ton son." } else { "Choisis un style pour régler tout le son du PC." };
         Self::title(ui, "Mon casque", note);
-        if look::switch(ui, pos2(LEFT + WIDTH, 44.0), "casque actif", "Actif", &mut e.on, hue).1 {
+        let (x, clicked) = look::switch(ui, pos2(LEFT + WIDTH, 44.0), "casque actif", "Actif", &mut e.on, hue);
+        if clicked {
             *self.shared.ear_error.lock().unwrap() = None;
         }
-        let mut moved = false;
+        let mut moved = look::switch(ui, pos2(x - 24.0, 44.0), "cinéma", "Son cinéma 3D", &mut s.cinema, hue).1 && s.cinema;
         let p = ui.painter();
         for (i, (name, freq)) in [("Basses", 60.0), ("Médiums", 900.0), ("Voix et détails", 2800.0), ("Aigus", 10_000.0)].into_iter().enumerate() {
             let band = |e: &mut Ear, set: Option<f32>| {
@@ -895,7 +896,7 @@ mod tests {
         assert_eq!(desk.pull("slider Hauteur de voix", MIN).voice.pitch, -6.0);
         assert_eq!(desk.pull("slider « S » adoucis", MAX).voice.soft_s, 1.0);
         assert_eq!(desk.pull("slider Studio automatique", MIN).voice.studio, 0.0);
-        assert_eq!(desk.pull("slider Anti-bruit IA", MIN).voice.clean, 0.0);
+        assert_eq!(desk.pull("slider Anti-bruit et clavier", MIN).voice.clean, 0.0);
         assert!(!desk.click("switch voix active").voice.on);
         assert!(desk.pull("slider Clarté", MAX).voice.on, "moving a slider turns the voice back on");
         assert!(desk.click("switch m'entendre").monitor);
@@ -930,6 +931,10 @@ mod tests {
             assert_eq!((got.ear, got.voice), (preset, voice), "{name}");
         }
         assert_eq!(desk.click("switch casque actif").ear.on, false);
+        let got = desk.click("switch cinéma");
+        assert!(got.cinema && got.ear.on, "it switches the headset on, or nothing would be heard");
+        let got = desk.click("switch cinéma");
+        assert!(!got.cinema && got.ear.on);
         for (band, of) in [("Basses", (|e| e.bass) as fn(Ear) -> f32), ("Médiums", |e| e.mids), ("Voix et détails", |e| e.speech), ("Aigus", |e| e.treble)] {
             desk.click("chip Neutre");
             let name = format!("band {band}");

@@ -271,6 +271,10 @@ impl Pitch {
 /// Removes background noise with RNNoise, a small neural network that runs on the processor.
 struct Cleaner {
     ai: Box<DenoiseState<'static>>,
+    /// The network leaves a good part of a keyboard, but never takes it for a voice: between the
+    /// words, the way closes. Frames it still stays open, and how far it is open.
+    held: u32,
+    open: f32,
     input: Vec<f32>,
     /// The network answers one frame late; the untouched voice is delayed to match.
     previous: [f32; Self::FRAME],
@@ -279,9 +283,12 @@ struct Cleaner {
 
 impl Cleaner {
     const FRAME: usize = DenoiseState::FRAME_SIZE;
+    const SPEECH: f32 = 0.3;
+    /// 180 ms after the last sound of speech, so that the end of a word is never cut.
+    const HOLD: u32 = 18;
 
     fn new() -> Self {
-        Cleaner { ai: DenoiseState::new(), input: vec![], previous: [0.0; Self::FRAME], ready: VecDeque::new() }
+        Cleaner { ai: DenoiseState::new(), held: 0, open: 0.0, input: vec![], previous: [0.0; Self::FRAME], ready: VecDeque::new() }
     }
     /// `heard` receives each cleaned frame and how likely it is to be speech, 0..1.
     fn run(&mut self, block: &mut [f32], amount: f32, mut heard: impl FnMut(&[f32], f32)) {
@@ -292,8 +299,13 @@ impl Cleaner {
         while self.input.len() >= Self::FRAME {
             let mut frame = [0.0; Self::FRAME];
             let speech = self.ai.process_frame(&mut frame, &self.input[..Self::FRAME]);
+            // `speech` is about the coming frame: that is enough notice to open before a word.
+            self.held = if speech > Self::SPEECH { Self::HOLD } else { self.held.saturating_sub(1) };
+            let wanted = (self.held > 0) as u8 as f32;
+            let glide = smoothing(if wanted > self.open { 2.5 } else { 25.0 });
             for (out, dry) in frame.iter_mut().zip(&self.previous) {
-                *out = (*out * (1.0 - dry_part) + dry * dry_part) / 32768.0;
+                self.open += (wanted - self.open) * glide;
+                *out = (*out * self.open * (1.0 - dry_part) + dry * dry_part) / 32768.0;
             }
             self.previous.copy_from_slice(&self.input[..Self::FRAME]);
             self.input.drain(..Self::FRAME);
@@ -564,9 +576,55 @@ fn round_off(x: f32) -> f32 {
     if over <= 0.0 { x } else { (KNEE + (0.98 - KNEE) * (over / (0.98 - KNEE)).tanh()).copysign(x) }
 }
 
+/// Moves the sound out of the head, as in a cinema: the sides are spread, and the walls of a small
+/// room answer each ear at its own time. What is in the middle (voices) and the bass stay as they are.
+struct Cinema {
+    /// The last 85 ms, without the bass.
+    past: Vec<Frame>,
+    now: usize,
+    low: Frame,
+    soft: Frame,
+    /// 0..1, so that switching it never clicks.
+    amount: f32,
+}
+
+impl Cinema {
+    const SIZE: usize = 4096;
+    /// When each ear hears each wall, in samples, and how strongly.
+    const WALLS: [([usize; 2], f32); 6] = [([341, 397], 0.34), ([541, 631], 0.28), ([859, 787], 0.22), ([1117, 1291], 0.18), ([1523, 1637], 0.13), ([2011, 1839], 0.10)];
+
+    fn new() -> Self {
+        Cinema { past: vec![[0.0; 2]; Self::SIZE], now: 0, low: [0.0; 2], soft: [0.0; 2], amount: 0.0 }
+    }
+    fn run(&mut self, f: Frame, on: bool) -> Frame {
+        self.amount += (on as u8 as f32 - self.amount) * smoothing(30.0);
+        let split = 1.0 - (-TAU * 160.0 / RATE).exp();
+        let dull = 1.0 - (-TAU * 5000.0 / RATE).exp();
+        let high: Frame = std::array::from_fn(|i| {
+            self.low[i] += (f[i] - self.low[i]) * split;
+            f[i] - self.low[i]
+        });
+        self.now = (self.now + 1) % Self::SIZE;
+        self.past[self.now] = high;
+        if self.amount < 1e-4 {
+            return f;
+        }
+        let side = (high[0] - high[1]) / 2.0;
+        std::array::from_fn(|ear| {
+            // Walls take turns between the two sides of the room.
+            let room: f32 = Self::WALLS.iter().enumerate().map(|(i, (at, k))| k * self.past[(self.now + Self::SIZE - at[ear]) % Self::SIZE][(ear + i) % 2]).sum();
+            self.soft[ear] += (room - self.soft[ear]) * dull;
+            let spread = if ear == 0 { side } else { -side };
+            f[ear] + (0.6 * spread + 0.55 * self.soft[ear]) * self.amount
+        })
+    }
+}
+
 /// Headset chain: tone, width, levelling, bass, then a limiter so that big boosts never crackle.
 pub struct EarChain {
     ear: Ear,
+    pub cinema: bool,
+    around: Cinema,
     eq: [[Biquad; 3]; 2],
     level: Leveller,
     bass: Bass,
@@ -578,7 +636,7 @@ impl EarChain {
     const ROUNDED: f32 = 1.25;
 
     pub fn new(ear: Ear) -> Self {
-        EarChain { ear, eq: [ear.filters(); 2], level: Leveller::default(), bass: Bass::new(), hold: 1.0, room: Self::room(&ear) }
+        EarChain { ear, cinema: false, around: Cinema::new(), eq: [ear.filters(); 2], level: Leveller::default(), bass: Bass::new(), hold: 1.0, room: Self::room(&ear) }
     }
     /// Turns down a little before boosting the mids or highs. The bass has its own path.
     fn room(ear: &Ear) -> f32 {
@@ -604,6 +662,7 @@ impl EarChain {
         let (boost, amount) = (self.ear.bass_gain(), (self.ear.bass.abs() * 20.0).min(1.0));
         let (release, recover) = ( smoothing(150.0), smoothing(50.0));
         for f in block.iter_mut() {
+            *f = self.around.run(*f, self.cinema);
             // Before the boost: more bass must not make the leveller turn everything down.
             let level = if self.ear.steady > 0.0 { self.level.run(f[0].abs().max(f[1].abs()), &steady) } else { 1.0 };
             for (x, eq) in f.iter_mut().zip(&mut self.eq) {
@@ -620,6 +679,9 @@ impl EarChain {
             if z.abs() < 1e-15 {
                 *z = 0.0;
             }
+        }
+        for z in self.around.low.iter_mut().chain(&mut self.around.soft).filter(|z| z.abs() < 1e-15) {
+            *z = 0.0;
         }
     }
 }
@@ -751,6 +813,47 @@ mod tests {
         }
     }
     #[test]
+    fn cinema_opens_the_sides_and_spares_voices_and_bass() {
+        let run = |on: bool, x: &[Frame]| {
+            let (mut y, mut chain) = (x.to_vec(), EarChain::new(EAR_PRESETS[0].1));
+            chain.cinema = on;
+            y.chunks_mut(480).for_each(|b| chain.run(b));
+            y.split_off(24_000)
+        };
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 * 0.2 - 0.1
+        };
+        let middle: Vec<Frame> = (0..96_000).map(|_| [noise(); 2]).collect();
+        let stereo: Vec<Frame> = (0..96_000).map(|_| [noise(), noise()]).collect();
+        let part = |x: &[Frame], sign: f32| level(&x.iter().map(|f| (f[0] + sign * f[1]) / 2.0).collect::<Vec<_>>());
+        for x in [&middle, &stereo] {
+            assert_eq!(run(false, x), run(false, x));
+            assert!(run(false, x).iter().zip(&x[24_000..]).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3), "off changes nothing");
+        }
+        let (voice, music) = (run(true, &middle), run(true, &stereo));
+        let (same, wider) = (part(&voice, 1.0) - part(&middle, 1.0), part(&music, -1.0) - part(&stereo, -1.0));
+        println!("CINEMA middle {same:+.1} dB, its room {:.1} dB under, sides {wider:+.1} dB, whole middle of a song {:+.1}", part(&voice, 1.0) - part(&voice, -1.0), part(&music, 1.0) - part(&stereo, 1.0));
+        assert!(same.abs() < 1.0 && wider > 3.0, "middle {same}, sides {wider}");
+        // The middle now has some room around it, well below the voice itself.
+        assert!((8.0..20.0).contains(&(part(&voice, 1.0) - part(&voice, -1.0))));
+        let low: Vec<Frame> = sine(50.0, 0.2).iter().map(|x| [*x; 2]).collect();
+        assert!((part(&run(true, &low), 1.0) - part(&low, 1.0)).abs() < 1.0, "bass {}", part(&run(true, &low), 1.0) - part(&low, 1.0));
+        assert!(run(true, &song(true)).iter().flatten().all(|x| x.abs() <= 1.0));
+    }
+    #[test]
+    fn cinema_switches_without_a_click() {
+        let x: Vec<Frame> = sine(300.0, 0.3).iter().map(|x| [*x, -*x]).collect();
+        let (mut y, mut chain) = (x.clone(), EarChain::new(EAR_PRESETS[0].1));
+        for (i, b) in y.chunks_mut(480).enumerate() {
+            chain.cinema = (i / 25) % 2 == 1;
+            chain.run(b);
+        }
+        let step = |x: &[Frame]| x.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(step(&y) < 2.0 * step(&x), "{} against {}", step(&y), step(&x));
+    }
+    #[test]
     fn pitch_moves_the_voice_both_ways() {
         for semis in [-6.0, -2.0, 3.0, 6.0] {
             let out = through(Voice { pitch: semis, ..FLAT }, sine(200.0, 0.3));
@@ -774,6 +877,77 @@ mod tests {
         let after = |clean| without - level(&through(Voice { clean, ..FLAT }, fan.clone()));
         assert!(after(1.0) > 18.0, "only {} dB removed", after(1.0));
         assert!((9.0..14.0).contains(&after(0.5)), "half: {} dB", after(0.5));
+    }
+    /// Someone typing: a hard click for each key going down, a softer one coming up, each with the
+    /// knock of the desk and a little room.
+    fn typing(len: usize, loud: f32) -> Vec<f32> {
+        let mut seed = 7u32;
+        let mut dice = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        let (mut x, mut at) = (vec![0.0; len], 2000.0);
+        while (at as usize) < len {
+            let (hit, pitch) = (loud * (0.5 + 0.5 * dice()), 2000.0 + 2500.0 * dice());
+            for (start, hit) in [(at, hit), (at + 3000.0 + 3000.0 * dice(), hit * 0.5)] {
+                let mut plastic = Biquad::band_pass(pitch, 1.2);
+                for (i, x) in x.iter_mut().skip(start as usize).take(4800).enumerate() {
+                    let t = i as f32 / RATE;
+                    let body = (-t * 350.0).exp() + 0.08 * (-t * 40.0).exp();
+                    *x += hit * (3.0 * plastic.run(dice() * 2.0 - 1.0) * body + 0.4 * (TAU * 180.0 * t).sin() * (-t * 90.0).exp());
+                }
+            }
+            at += 4000.0 + 5000.0 * dice();
+        }
+        x
+    }
+    #[test]
+    fn typing_is_silenced_when_nobody_speaks() {
+        let keys = typing(96_000, 0.3);
+        let without = level(&through(FLAT, keys.clone()));
+        let after = without - level(&through(Voice { clean: 1.0, ..FLAT }, keys));
+        assert!(after > 30.0, "only {after} dB removed");
+    }
+    /// `VELOURS_WAV=voice.f32`: how much typing gets through, during the pauses and under the words.
+    #[test]
+    #[ignore = "needs a recording"]
+    fn measure_typing() {
+        let voice: Vec<f32> = std::fs::read(std::env::var("VELOURS_WAV").unwrap()).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let peak = voice.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let voice: Vec<f32> = voice.iter().map(|x| x * 0.4 / peak).collect();
+        let clean = |x: &[f32]| {
+            let (mut cleaner, mut y, mut said) = (Cleaner::new(), x.to_vec(), vec![]);
+            y.chunks_mut(480).for_each(|b| cleaner.run(b, 1.0, |_, p| said.push(p)));
+            (y, said)
+        };
+        let power = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32;
+        let mean = |x: Vec<f32>| 10.0 * (x.iter().sum::<f32>() / x.len() as f32).max(1e-12).log10();
+        let (alone, said) = clean(&voice);
+        // What the network alone would give, to hear what the finish costs the voice.
+        let mut ai = DenoiseState::new();
+        let mut bare = vec![];
+        for f in voice.chunks_exact(480) {
+            let mut out = [0.0; 480];
+            ai.process_frame(&mut out, &f.iter().map(|x| x * 32768.0).collect::<Vec<_>>());
+            bare.extend(out.map(|x| x / 32768.0));
+        }
+        // A pause has nothing said for 150 ms on either side.
+        let talk: Vec<bool> = voice.chunks(480).map(|f| power(f) > 1e-5).collect();
+        let pause: Vec<bool> = (0..talk.len()).map(|i| !talk[i.saturating_sub(15)..(i + 15).min(talk.len())].contains(&true)).collect();
+        let pick = |x: &[f32], on: &[bool]| mean(x.chunks(480).zip(on).filter(|(_, on)| **on).map(|(f, _)| power(f)).collect());
+        let lost: Vec<f32> = bare.iter().zip(&alone).map(|(a, b)| a - b).collect();
+        let late: Vec<bool> = (0..talk.len()).map(|i| i > 0 && talk[i - 1]).collect();
+        println!("TYPING lost of the voice {:.1} dB under it; speech heard in {} of {} frames", pick(&bare, &late) - pick(&lost, &late), said.iter().filter(|p| **p > 0.5).count(), talk.iter().filter(|t| **t).count());
+        println!("TYPING voice {:.1} dB, cleaned alone {:.1}, {} pauses of {}", pick(&voice, &talk), pick(&alone, &talk), pause.iter().filter(|p| **p).count(), talk.len());
+        for loud in [0.05, 0.15, 0.4] {
+            let keys = typing(voice.len(), loud);
+            let mix: Vec<f32> = voice.iter().zip(&keys).map(|(a, b)| a + b).collect();
+            let (out, said) = clean(&mix);
+            let left: Vec<f32> = out.iter().zip(&alone).map(|(a, b)| a - b).collect();
+            let fooled = said.iter().zip(&pause).filter(|(p, on)| **on && **p > 0.5).count();
+            println!("TYPING keys at {loud}: pauses {:.1} -> {:.1} dB, under words {:.1} -> {:.1} dB, voice {:.1}, taken for speech {fooled}",
+                pick(&mix, &pause), pick(&out, &pause), pick(&keys, &talk), pick(&left, &talk), pick(&out, &talk));
+        }
     }
     #[test]
     fn clean_copes_with_any_block_size() {

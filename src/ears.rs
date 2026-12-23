@@ -213,9 +213,9 @@ fn session(shared: &Shared, headset: &str) -> Res<()> {
     let mut chain = EarChain::new(shared.settings.lock().unwrap().ear);
     let (mut block, mut tick): (Vec<Frame>, u32) = (vec![], 0);
     while !shared.quit.load(Relaxed) {
-        let (ear, same) = {
+        let (ear, cinema, same) = {
             let s = shared.settings.lock().unwrap();
-            (s.ear, s.headset.as_deref() == Some(headset))
+            (s.ear, s.cinema, s.headset.as_deref() == Some(headset))
         };
         if !ear.on || !same || shared.no_link.load(Relaxed) || (tick % 300 == 299 && !direct::ready(headset)) {
             return Ok(());
@@ -224,6 +224,7 @@ fn session(shared: &Shared, headset: &str) -> Res<()> {
         tick = tick.wrapping_add(1);
         if link.listen(&mut block) && !block.is_empty() {
             chain.set(ear);
+            chain.cinema = cinema;
             chain.run(&mut block);
             link.answer(&block);
         }
@@ -408,12 +409,17 @@ mod tests {
             let on = play("widened");
             shared.settings.lock().unwrap().ear = Ear { bass: 1.0, ..wide };
             let bass = play("bass at full");
+            {
+                let mut s = shared.settings.lock().unwrap();
+                (s.cinema, s.ear) = (true, EAR_PRESETS[0].1);
+            }
+            let cinema = play("cinema");
             shared.settings.lock().unwrap().ear.on = false;
             let after = play("switched off again");
             shared.quit.store(true, Relaxed);
             assert!(off.0[1] < 0.0005 && after.0[1] < 0.0005, "off, nothing is touched");
-            assert!((0.0035..0.0065).contains(&on.0[1]) && bass.0[1] > on.0[1] * 1.3);
-            assert!([off.1, on.1, bass.1, after.1] == [0; 4], "the sound has holes");
+            assert!((0.0035..0.0065).contains(&on.0[1]) && bass.0[1] > on.0[1] * 1.3 && cinema.0[1] > 0.0008);
+            assert!([off.1, on.1, bass.1, cinema.1, after.1] == [0; 5], "the sound has holes");
         });
     }
 }

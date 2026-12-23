@@ -39,6 +39,8 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub struct Settings {
     pub voice: Voice,
     pub ear: Ear,
+    /// The sound of the PC all around instead of inside the head.
+    pub cinema: bool,
     pub fx: Fx,
     pub place: Place,
     /// NVIDIA Studio Voice, on the graphics card.
@@ -59,6 +61,7 @@ impl Default for Settings {
         Settings {
             voice: Voice::default(),
             ear: Ear::default(),
+            cinema: false,
             fx: Fx::default(),
             place: Place::default(),
             nvidia: false,
