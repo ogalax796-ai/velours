@@ -4,6 +4,7 @@ mod ears;
 mod engine;
 mod fx;
 mod look;
+mod morph;
 mod nvidia;
 mod tray;
 mod update;
@@ -11,7 +12,7 @@ mod update;
 use dsp::{EAR_PRESETS, Ear, PRESETS};
 use eframe::egui::*;
 use engine::{HEADSET, PC, Settings, Shared, VIRTUAL, VOICE};
-use fx::{FX_PRESETS, Fx};
+use fx::{FX_PRESETS, Fx, PLACES, Place};
 use look::{AMETHYST, Cloth, EMERALD, GARNET, Hue, INK, Icon, RED, SAPPHIRE, Slider, dress, glide, glide_from, mix, regular, semibold, veil};
 use std::path::PathBuf;
 use std::process::Command;
@@ -91,6 +92,8 @@ struct App {
     levels: [f32; 4],
     drawn: Instant,
     page: Page,
+    /// The effects page shows the places instead of the characters.
+    around: std::cell::Cell<bool>,
     /// Counts the page changes: each one plays its own movement.
     turns: u32,
     /// Where the new page comes from: below or above.
@@ -139,6 +142,7 @@ impl App {
             frames: 0,
             update: update::Shared::default(),
             saved: (Instant::now(), String::new()),
+            around: (cfg!(feature = "capture") && std::env::var_os("VELOURS_AMBIANCE").is_some()).into(),
         }
     }
 
@@ -156,7 +160,7 @@ impl App {
         (s.mic, s.headset, s.cable) = (Some("a".into()), Some("b".into()), Some("c".into()));
         s.volume = [1.3, 1.0, 0.7, 1.0];
         s.ear = EAR_PRESETS[2].1;
-        s.fx = FX_PRESETS[3].1;
+        s.fx = FX_PRESETS[2].1;
         s.voice = PRESETS[1].1;
         let words = var("VELOURS_ERREUR");
         *self.shared.error.lock().unwrap() = (!words.is_empty()).then_some(words);
@@ -270,29 +274,55 @@ impl App {
 
     fn fx_page(&self, ui: &Ui, s: &mut Settings) {
         let hue = AMETHYST;
-        Self::title(ui, "Effets", "Ils s'ajoutent à ton style de voix.");
+        let around = self.around.get();
+        Self::title(ui, "Effets", if around { "L'endroit d'où tu parles. Il s'ajoute à ta voix." } else { "Deviens quelqu'un d'autre. Seule ta façon de parler reste." });
+        for (i, name) in ["Changer ma voix", "Ambiance"].into_iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(LEFT + 126.0 + i as f32 * 159.0, 27.0), vec2(150.0, 34.0));
+            if look::chip(ui, rect, name, around == (i == 1), hue) {
+                self.around.set(i == 1);
+            }
+        }
         look::switch(ui, pos2(LEFT + WIDTH, 44.0), "m'entendre", "M'entendre", &mut s.monitor, hue);
+        if around {
+            let p = &mut s.place;
+            Self::styles(ui, 234.0, &PLACES, p, hue);
+            let on = *p != PLACES[0].1;
+            let cell = |i| Self::cell(396.0, 76.0, i);
+            Self::slide(ui, cell(0), hue, on, "Réverb", &mut p.reverb);
+            let shown = format!("{:.0} %", p.room * 100.0);
+            look::slider(ui, cell(1), hue, on, &mut p.room, Slider { name: "Taille de la salle", reset: 0.5, shown, centered: false });
+            Self::slide(ui, cell(2), hue, on, "Écho", &mut p.echo);
+            let shown = format!("{:.0} ms", p.echo_ms());
+            look::slider(ui, cell(3), hue, on, &mut p.time, Slider { name: "Temps de l'écho", reset: 0.4, shown, centered: false });
+            Self::slide(ui, cell(4), hue, on, "Téléphone, mégaphone", &mut p.radio);
+            return;
+        }
         let f = &mut s.fx;
         Self::styles(ui, 234.0, &FX_PRESETS, f, hue);
         let on = *f != FX_PRESETS[0].1;
-        let cell = |i| Self::cell(378.0, 66.0, i);
-        Self::slide(ui, cell(0), hue, on, "Autotune", &mut f.tune);
+        let cell = |i| Self::cell(384.0, 64.0, i);
+        for (i, name, value, words) in [
+            (0, "Hauteur de voix", &mut f.pitch, ["normale", "plus grave", "plus aiguë"]),
+            (1, "Taille de la gorge", &mut f.size, ["normale", "plus grande", "plus petite"]),
+        ] {
+            let mut at = *value / 24.0 + 0.5;
+            let shown = match *value {
+                0.0 => words[0].into(),
+                v => format!("{} ({v:+})", words[1 + (v > 0.0) as usize]),
+            };
+            look::slider(ui, cell(i), hue, on, &mut at, Slider { name, reset: 0.5, shown, centered: true });
+            *value = ((at - 0.5) * 48.0).round() / 2.0;
+        }
+        Self::slide(ui, cell(2), hue, on, "Grognement", &mut f.rough);
+        Self::slide(ui, cell(3), hue, on, "Double très grave", &mut f.under);
+        Self::slide(ui, cell(4), hue, on, "Souffle", &mut f.breath);
+        Self::slide(ui, cell(5), hue, on, "Tremblement", &mut f.wobble);
+        Self::slide(ui, cell(6), hue, on, "Robot", &mut f.robot);
+        Self::slide(ui, cell(7), hue, on, "Chorale", &mut f.choir);
+        Self::slide(ui, cell(8), hue, on, "Autotune", &mut f.tune);
         let mut key = f.key / 12.0;
-        look::slider(ui, cell(1), hue, on, &mut key, Slider { name: "Notes de l'autotune", reset: 0.0, shown: f.key_name(), centered: false });
+        look::slider(ui, cell(9), hue, on, &mut key, Slider { name: "Notes de l'autotune", reset: 0.0, shown: f.key_name(), centered: false });
         f.key = (key * 12.0).round();
-        Self::slide(ui, cell(2), hue, on, "Réverb", &mut f.reverb);
-        let shown = format!("{:.0} %", f.room * 100.0);
-        look::slider(ui, cell(3), hue, on, &mut f.room, Slider { name: "Taille de la salle", reset: 0.5, shown, centered: false });
-        Self::slide(ui, cell(4), hue, on, "Écho", &mut f.echo);
-        let shown = format!("{:.0} ms", f.echo_ms());
-        look::slider(ui, cell(5), hue, on, &mut f.time, Slider { name: "Temps de l'écho", reset: 0.4, shown, centered: false });
-        Self::slide(ui, cell(6), hue, on, "Chorale", &mut f.choir);
-        Self::slide(ui, cell(7), hue, on, "Robot", &mut f.robot);
-        Self::slide(ui, cell(8), hue, on, "Téléphone, mégaphone", &mut f.radio);
-        let mut pitch = f.pitch / 24.0 + 0.5;
-        let shown = if f.pitch == 0.0 { "normale".into() } else { format!("{:+.0}", f.pitch) };
-        look::slider(ui, cell(9), hue, on, &mut pitch, Slider { name: "Grave ou aigu", reset: 0.5, shown, centered: true });
-        f.pitch = ((pitch - 0.5) * 24.0).round();
     }
 
     fn ear_page(&self, ui: &Ui, s: &mut Settings) {
@@ -511,18 +541,24 @@ fn freq_at(x: f32) -> f32 {
 }
 
 /// Not a measurement: a drawing of what the effects do to the voice, between 0 and 1.
-fn portrait(f: &Fx, x: f32) -> f32 {
+fn portrait(f: &Fx, place: &Place, x: f32) -> f32 {
     use std::f32::consts::PI;
     let t = ((x - LEFT) / WIDTH).clamp(0.0, 1.0);
-    let mut y = 0.3 + 0.05 * (t * 7.0).sin() + f.pitch / 12.0 * 0.24;
-    // Repeats that fade, a tail that lasts, voices side by side.
-    y += f.echo * 0.75 * (-t * 2.2).exp() * (PI * t * (9.0 - 6.0 * f.time)).cos().abs().powi(5);
-    y += f.reverb * 0.6 * (-t * (5.0 - 3.6 * f.room)).exp();
-    y += f.choir * 0.14 * (t * 30.0).sin();
+    // The higher the note, the higher the cloth. The smaller the throat, the tighter its waves.
+    let tight = 2f32.powf(f.size / 7.0);
+    let mut y = 0.34 + 0.09 * (t * 11.0 * tight).sin() + f.pitch / 12.0 * 0.2;
+    y += f.under * 0.12 * (t * 5.5 * tight).sin();
+    y += f.rough * 0.16 * ((t * 13.0).fract() - 0.5) * if (t * 13.0) as i32 % 2 == 0 { 1.0 } else { 0.4 };
+    y += f.breath * 0.05 * ((t * 91.0).sin() + (t * 57.0).sin());
+    y += f.wobble * 0.11 * (t * 24.0).sin();
+    y += f.choir * 0.12 * (t * 30.0).sin();
     y += f.robot * 0.13 * (t * 44.0).sin().signum();
-    y += f.tune * ((y * 7.0).round() / 7.0 - y);
+    y += f.tune * (((0.5 + 0.4 * (t * 8.0).sin()) * 5.0).round() / 5.0 * 0.8 - y);
+    // Repeats that fade, a tail that lasts.
+    y += place.echo * 0.75 * (-t * 2.2).exp() * (PI * t * (9.0 - 6.0 * place.time)).cos().abs().powi(5);
+    y += place.reverb * 0.6 * (-t * (5.0 - 3.6 * place.room)).exp();
     let cut = ((t - 0.24) * 14.0).clamp(0.0, 1.0) * ((0.8 - t) * 14.0).clamp(0.0, 1.0);
-    (y * (1.0 - f.radio * (1.0 - cut)) + f.radio * 0.3 * cut).clamp(0.02, 1.0)
+    (y * (1.0 - place.radio * (1.0 - cut)) + place.radio * 0.3 * cut).clamp(0.02, 1.0)
 }
 
 impl eframe::App for App {
@@ -593,7 +629,7 @@ impl eframe::App for App {
             _ if !on => page.y_at(0.0),
             Page::Voice => page.y_at(eq.iter().map(|b| b.response_db(freq_at(x))).sum()),
             Page::Ear => page.y_at(s.ear.response_db(freq_at(x))),
-            Page::Fx => lerp(212.0..=104.0, portrait(&s.fx, x)),
+            Page::Fx => lerp(212.0..=104.0, portrait(&s.fx, &s.place, x)),
             Page::Settings => 142.0 + 12.0 * (x / 90.0).sin(),
         });
         self.menu(ui, hue);
@@ -689,7 +725,11 @@ fn main() -> eframe::Result {
     #[cfg(not(feature = "capture"))]
     let _only_one = unsafe {
         let mutex = windows::Win32::System::Threading::CreateMutexW(None, true, &windows::core::HSTRING::from(instance()));
-        if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+        if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+            // Released when the other one is really gone, its settings saved and the sound given back.
+            && !(tray::replace_the_other()
+                && mutex.as_ref().is_ok_and(|m| windows::Win32::System::Threading::WaitForSingleObject(*m, 15_000) != windows::Win32::Foundation::WAIT_TIMEOUT))
+        {
             tray::wake_the_other();
             return Ok(());
         }
@@ -853,12 +893,24 @@ mod tests {
             assert_eq!((got.fx, got.voice), (preset, voice), "{name}");
         }
         desk.click("chip Aucun");
-        assert_eq!(desk.pull("slider Autotune", MAX).fx.tune, 1.0);
+        for (name, of) in [
+            ("Grognement", (|f| f.rough) as fn(Fx) -> f32), ("Double très grave", |f| f.under), ("Souffle", |f| f.breath), ("Tremblement", |f| f.wobble),
+            ("Robot", |f| f.robot), ("Chorale", |f| f.choir), ("Autotune", |f| f.tune),
+        ] {
+            assert_eq!(of(desk.pull(&format!("slider {name}"), MAX).fx), 1.0, "{name}");
+        }
         assert_eq!(desk.pull("slider Notes de l'autotune", MAX).fx.key, 12.0);
-        assert_eq!(desk.pull("slider Réverb", MAX).fx.reverb, 1.0);
-        assert_eq!(desk.pull("slider Écho", MAX).fx.echo, 1.0);
-        assert_eq!(desk.pull("slider Robot", MAX).fx.robot, 1.0);
-        assert_eq!(desk.pull("slider Grave ou aigu", MAX).fx.pitch, 12.0);
+        assert_eq!(desk.pull("slider Hauteur de voix", MAX).fx.pitch, 12.0);
+        let fx = desk.pull("slider Taille de la gorge", MIN).fx;
+        assert_eq!(fx.size, -12.0);
+        desk.click("chip Ambiance");
+        for (name, place) in PLACES {
+            let got = desk.click(&format!("chip {name}"));
+            assert_eq!((got.place, got.fx), (place, fx), "{name}");
+        }
+        assert_eq!(desk.pull("slider Réverb", MAX).place.reverb, 1.0);
+        assert_eq!(desk.pull("slider Écho", MAX).place.echo, 1.0);
+        assert_eq!(desk.pull("slider Téléphone, mégaphone", MAX).place.radio, 1.0);
     }
 
     #[test]

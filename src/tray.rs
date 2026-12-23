@@ -123,7 +123,7 @@ pub fn start(ctx: &Context) {
                 let kind = WNDCLASSW { lpfnWndProc: Some(on_message), hInstance: module.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
                 RegisterClassW(&kind);
                 TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
-                let window = CreateWindowExW(WINDOW_EX_STYLE(0), &class, &class, WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(module.into()), None)?;
+                let window = CreateWindowExW(WINDOW_EX_STYLE(0), &class, &HSTRING::from(crate::update::VERSION), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(module.into()), None)?;
                 Shell_NotifyIconW(NIM_ADD, &icon(window)).ok()?;
                 WINDOW.store(window.0 as isize, Relaxed);
                 let mut message = MSG::default();
@@ -142,6 +142,18 @@ pub fn remove() {
     let window = HWND(WINDOW.load(Relaxed) as _);
     if ready() {
         unsafe { SendMessageW(window, WM_CLOSE, None, None) };
+    }
+}
+
+/// Asks the copy that is already running to leave if it is another version: the one just opened
+/// is the one wanted. Copies before 0.5.1 do not carry their version, so they leave too.
+pub fn replace_the_other() -> bool {
+    unsafe {
+        let Ok(window) = FindWindowW(&class(), None) else { return false };
+        let mut title = [0; 32];
+        let n = GetWindowTextW(window, &mut title) as usize;
+        String::from_utf16_lossy(&title[..n]) != crate::update::VERSION
+            && PostMessageW(Some(window), WM_COMMAND, WPARAM(QUIT), LPARAM(0)).is_ok()
     }
 }
 

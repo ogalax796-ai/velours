@@ -165,7 +165,7 @@ impl Biquad {
             [1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a],
         )
     }
-    fn shelf(freq: f32, db: f32, high: bool) -> Self {
+    pub fn shelf(freq: f32, db: f32, high: bool) -> Self {
         let (s, c) = (TAU * freq / RATE).sin_cos();
         let a = gain(db / 2.0);
         let beta = a.sqrt() * s * std::f32::consts::SQRT_2;

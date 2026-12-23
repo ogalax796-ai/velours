@@ -6,7 +6,7 @@
 use crate::dsp::{Chain, Drift, Ear, Frame, Limiter, Voice};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use crate::fx::{Fx, FxChain};
+use crate::fx::{Fx, FxChain, Place};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -37,6 +37,7 @@ pub struct Settings {
     pub voice: Voice,
     pub ear: Ear,
     pub fx: Fx,
+    pub place: Place,
     /// NVIDIA Studio Voice, on the graphics card.
     pub nvidia: bool,
     /// Whether the user knows that closing the window leaves the app running.
@@ -56,6 +57,7 @@ impl Default for Settings {
             voice: Voice::default(),
             ear: Ear::default(),
             fx: Fx::default(),
+            place: Place::default(),
             nvidia: false,
             tray_told: false,
             volume: [1.0; 4],
@@ -397,7 +399,10 @@ fn session(shared: &Shared) -> Res<()> {
     shared.error.lock().unwrap().clone_from(&no_cable);
 
     let mut chain = Chain::new(shared.settings.lock().unwrap().voice);
-    let mut fx = FxChain::new(shared.settings.lock().unwrap().fx);
+    let mut fx = {
+        let s = shared.settings.lock().unwrap();
+        FxChain::new(s.fx, s.place)
+    };
     let mut limiter = Limiter::new();
     let (mut voice, mut mix): (Vec<f32>, Vec<Frame>) = (vec![], vec![]);
     // Volumes glide to their new value over a block, otherwise moving a fader crackles.
@@ -433,7 +438,7 @@ fn session(shared: &Shared) -> Res<()> {
         }
         chain.set(s.voice);
         chain.run(&mut voice);
-        fx.set(s.fx);
+        fx.set(s.fx, s.place);
         fx.run(&mut voice);
         shared.auto_tone.iter().zip(chain.tone_db).for_each(|(seen, db)| seen.store(db.to_bits(), Relaxed));
 
