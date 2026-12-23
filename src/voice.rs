@@ -1,6 +1,6 @@
 //! The voice, treated as in a studio: cleaned, levelled, shaped. Mono, 48 kHz.
 use crate::clean::{Cleaner, DELAY, HOP};
-use crate::dsp::{Biquad, Leveller, RATE, Steady, calm, gain, smoothing};
+use crate::dsp::{Biquad, Even, Leveller, RATE, Steady, calm, gain, smoothing};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
@@ -157,6 +157,27 @@ impl Auto {
     }
 }
 
+/// USB asks for the sound 1000 times a second, and many microphones let that leak in: a whistle at
+/// every multiple of 1 kHz. What comes back the same each millisecond is learned, then taken away.
+struct Whistle {
+    shape: [f32; Self::PERIOD],
+    at: usize,
+}
+
+impl Whistle {
+    const PERIOD: usize = 48;
+    /// The loudest whistle it believes in: a held note is much louder, and stays.
+    const MOST: f32 = 0.001;
+
+    fn run(&mut self, x: &mut f32) {
+        let shape = &mut self.shape[self.at];
+        // 80 ms to learn: the clocks of the computer and of the microphone slowly drift apart.
+        *shape = (*shape + (*x - *shape).clamp(-4.0 * Self::MOST, 4.0 * Self::MOST) / 80.0).clamp(-Self::MOST, Self::MOST);
+        *x -= *shape;
+        self.at = (self.at + 1) % Self::PERIOD;
+    }
+}
+
 /// Closes the way between the sentences. The network keeps every voice: a television or somebody
 /// else in the room, much fainter than the person at the microphone, stops here.
 #[derive(Default)]
@@ -211,10 +232,11 @@ impl Moments {
     }
 }
 
-/// The whole chain: rumble filter, noise and room removal, gate, automatic level and tone, tone,
-/// brilliance, soft S, warmth, levelling.
+/// The whole chain: whistle of the USB, rumble filter, noise and room removal, gate, automatic level and tone, tone,
+/// brilliance, soft S, warmth, levelling. Between the words, the noise is never made louder.
 pub struct Chain {
     voice: Voice,
+    whistle: Whistle,
     eq: [Biquad; 6],
     moments: Moments,
     cleaner: Cleaner,
@@ -231,12 +253,20 @@ pub struct Chain {
     s_low: f32,
     s_env: [f32; 2],
     level: Leveller,
+    even: Even,
+    /// Moments left before the lift given to the voice is taken back, and what is left of it.
+    talks: u32,
+    rest: f32,
 }
 
 impl Chain {
+    /// Above this `clear`, somebody speaks: a real room alone reaches 7, a real voice starts at 11.
+    const SURE: f32 = 9.0;
+
     pub fn new(voice: Voice) -> Self {
         Chain {
             voice,
+            whistle: Whistle { shape: [0.0; Whistle::PERIOD], at: 0 },
             eq: voice.filters(),
             moments: Moments::default(),
             cleaner: Cleaner::new(),
@@ -251,6 +281,9 @@ impl Chain {
             s_low: 0.0,
             s_env: [0.0; 2],
             level: Leveller::default(),
+            even: Even::default(),
+            talks: 0,
+            rest: 1.0,
         }
     }
     pub fn set(&mut self, voice: Voice) {
@@ -272,15 +305,20 @@ impl Chain {
             self.tone_db = [0.0; 4];
             return;
         }
-        block.iter_mut().for_each(|x| *x = self.eq[0].run(*x));
+        for x in block.iter_mut() {
+            *x = self.eq[0].run(*x);
+            self.whistle.run(x);
+        }
         if self.listens() {
-            let (cleaner, gate, auto, clear) = (&mut self.cleaner, &mut self.gate, &mut self.auto, &mut self.clear);
+            let (cleaner, gate, auto, clear, talks) = (&mut self.cleaner, &mut self.gate, &mut self.auto, &mut self.clear, &mut self.talks);
             self.moments.run(block, |frame| {
                 *clear = cleaner.run(frame, v.clean, v.room);
                 if v.hush > 0.0 {
                     gate.run(frame, *clear, auto.usual_db(), v.hush);
                 }
-                auto.hear(frame, *clear > 3.0);
+                let speech = *clear > Self::SURE;
+                auto.hear(frame, speech);
+                *talks = if speech { Gate::HOLD } else { talks.saturating_sub(1) };
             });
         }
 
@@ -299,7 +337,11 @@ impl Chain {
         let (drive, bias) = (1.0 + 2.0 * v.warmth, 0.25f32);
         let (rest, slope) = (bias.tanh(), 1.0 - bias.tanh().powi(2));
 
+        let speaks = self.talks > 0 || !self.listens();
+        let glide = smoothing(if speaks { 2.5 } else { 150.0 });
+
         for s in block.iter_mut() {
+            let dry = *s;
             level += step;
             let mut x = *s * level;
             if v.studio > 0.0 {
@@ -332,7 +374,10 @@ impl Chain {
             if v.steady > 0.0 {
                 x *= self.level.run(x.abs(), &steady);
             }
-            *s = x;
+            // All of this lifts a voice; alone, the noise goes out as loud as it came in.
+            let same = self.even.run(dry, x).min(1.0);
+            self.rest += (if speaks { 1.0 } else { same } - self.rest) * glide;
+            *s = x * self.rest;
         }
         calm(self.eq.iter_mut().chain(&mut self.auto_eq).chain(&mut self.auto.ears).chain(&mut self.shine).chain([&mut self.s_ear]));
     }
@@ -431,6 +476,32 @@ pub mod tests {
         let after = |clean| without - level(&through(Voice { clean, ..FLAT }, fan.clone()));
         assert!(after(1.0) > 25.0, "only {} dB removed", after(1.0));
         assert!((9.0..14.0).contains(&after(0.5)), "half: {} dB", after(0.5));
+    }
+    #[test]
+    fn whistles_of_the_usb_go_and_notes_stay() {
+        // A clock 35 millionths slow, as measured on a real microphone.
+        let mut x = vec![0.0; 48_000];
+        for k in 1..=10 {
+            x.iter_mut().zip(sine(999.965 * k as f32, 1e-4)).for_each(|(x, s)| *x += s);
+        }
+        let before = level(&x[24_000..]);
+        let after = level(&through(FLAT, x));
+        assert!(after < before - 15.0, "from {before} to {after} dB");
+        for f in [1000.0, 2000.0, 440.0] {
+            let kept = level(&through(FLAT, sine(f, 0.2))) - db(0.2);
+            assert!(kept.abs() < 0.2, "a held note at {f} Hz moved by {kept} dB");
+        }
+    }
+    #[test]
+    fn noise_alone_is_not_made_louder() {
+        let (mut seed, mut low) = (1u32, 0.0);
+        let room: Vec<f32> = (0..96_000).map(|_| { low += (dice(&mut seed) * 0.02 - low) * 0.03; low }).collect();
+        for (name, preset) in PRESETS {
+            let v = Voice { clean: 0.0, room: 0.0, hush: 0.0, ..preset };
+            let more = level(&through(v, room.clone())) - level(&room[24_000..]);
+            // It takes back 20 dB at most, and « Radio » adds a little more.
+            assert!(more < 3.0, "{name} adds {more} dB");
+        }
     }
     #[test]
     fn typing_is_silenced_when_nobody_speaks() {
