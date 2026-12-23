@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "velours"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "nnnoiseless",

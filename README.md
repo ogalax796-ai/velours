@@ -2,12 +2,12 @@
 
 Une petite table de mixage pour Windows : elle embellit ta voix et règle le son de ton casque, sans avoir besoin de la carte graphique.
 
-- **Ma voix** : 10 styles (Studio, Podcast, Radio…), basses, chaleur, clarté, hauteur, anti-bruit par IA (RNNoise).
+- **Ma voix** : 10 styles (Studio, Podcast, Radio…), basses, chaleur, clarté, hauteur, anti-bruit par IA (RNNoise) qui coupe aussi le clavier entre tes phrases.
 - **Changer ma voix** : 14 vraies transformations (Démon, Alien, Autotune, Robot, Femme, Enfant, Monstre…), sans écho. La note et la taille de la gorge se règlent séparément.
 - **Ambiance** : 9 lieux (Concert, Grotte, Téléphone, Mégaphone…), réverb et écho.
 - **Dans ton vrai micro** : garde ton micro habituel dans Discord ou en jeu, les effets sont déjà dedans. Velours fermé, il redevient normal.
 - **Voix Studio NVIDIA** (en option) : avec une carte RTX 3060 ou mieux et [NVIDIA Broadcast](https://www.nvidia.com/broadcast-app/) 2.3, un bouton fait passer ta voix par leur IA. Elle ne peut pas aller dans ton vrai micro : la rallumer y met tes effets en pause.
-- **Mon casque** : 10 styles (Musique, Basses +, Rap, Jeu, Film…) pour tout le son du PC, directement dans ton vrai casque.
+- **Mon casque** : 10 styles (Musique, Basses +, Rap, Jeu, Film…) pour tout le son du PC, directement dans ton vrai casque. « Son cinéma 3D » ouvre le son autour de toi ; un clic l'éteint.
 - **Près de l'heure** : la croix cache la fenêtre, Velours continue. Clique sur son icône pour le rouvrir, clic droit pour quitter.
 - **Mises à jour** : clique sur « Version » en bas à droite.
 
