@@ -116,7 +116,7 @@ pub fn db(gain: f32) -> f32 {
 pub fn gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
-fn smoothing(ms: f32) -> f32 {
+pub fn smoothing(ms: f32) -> f32 {
     1.0 - (-1000.0 / (ms * RATE)).exp()
 }
 
@@ -132,11 +132,17 @@ impl Biquad {
     fn new(b: [f32; 3], a: [f32; 3]) -> Self {
         Biquad { b: b.map(|v| v / a[0]), a: [a[1] / a[0], a[2] / a[0]], z: [0.0; 2] }
     }
-    fn high_pass(freq: f32) -> Self {
+    pub fn high_pass(freq: f32) -> Self {
         let (s, c) = (TAU * freq / RATE).sin_cos();
         let alpha = s * std::f32::consts::FRAC_1_SQRT_2;
         let k = (1.0 + c) / 2.0;
         Self::new([k, -2.0 * k, k], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
+    }
+    pub fn low_pass(freq: f32) -> Self {
+        let (s, c) = (TAU * freq / RATE).sin_cos();
+        let alpha = s * std::f32::consts::FRAC_1_SQRT_2;
+        let k = (1.0 - c) / 2.0;
+        Self::new([k, 2.0 * k, k], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
     }
     fn band_pass(freq: f32, q: f32) -> Self {
         let (s, c) = (TAU * freq / RATE).sin_cos();
@@ -168,7 +174,7 @@ impl Biquad {
     fn retune(&mut self, new: Biquad) {
         *self = Biquad { z: self.z, ..new };
     }
-    fn run(&mut self, x: f32) -> f32 {
+    pub fn run(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;
@@ -187,7 +193,7 @@ impl Biquad {
 
 /// Reads a delay line faster or slower than it is written. When the delay runs out of range it
 /// jumps by the lag where the voice best repeats itself, so the splice falls on a pitch period.
-struct Pitch {
+pub struct Pitch {
     buf: Vec<f32>,
     write: usize,
     delay: f32,
@@ -200,7 +206,7 @@ impl Pitch {
     const FADE: usize = 256;
     const LAGS: std::ops::Range<usize> = 160..960;
 
-    fn new() -> Self {
+    pub fn new() -> Self {
         Pitch { buf: vec![0.0; Self::SIZE], write: 0, delay: 600.0, old_delay: 0.0, fade: 0 }
     }
     fn at(&self, delay: f32) -> f32 {
@@ -224,7 +230,7 @@ impl Pitch {
         };
         Self::LAGS.map(|l| (score(l), l)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1 as f32
     }
-    fn run(&mut self, x: f32, ratio: f32) -> f32 {
+    pub fn run(&mut self, x: f32, ratio: f32) -> f32 {
         self.write = (self.write + 1) % Self::SIZE;
         self.buf[self.write] = x;
         let drift = 1.0 - ratio;

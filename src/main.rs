@@ -2,11 +2,15 @@
 mod dsp;
 mod ears;
 mod engine;
+mod fx;
+mod nvidia;
+mod tray;
 mod update;
 
 use dsp::{Biquad, EAR_PRESETS, PRESETS};
 use eframe::egui::*;
 use engine::{HEADSET, PC, Settings, Shared, VIRTUAL, VOICE};
+use fx::FX_PRESETS;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -25,9 +29,23 @@ const CHANNELS: [(&str, Color32, f32); 4] = [
     ("Ma voix", PEACH, 2.0),
     ("Son du PC", Color32::from_rgb(0x7C, 0xC4, 0xE8), 2.0),
     ("Casque", Color32::from_rgb(0x8F, 0xD6, 0xA8), 1.0),
-    ("Micro virtuel", Color32::from_rgb(0xC7, 0xA2, 0xF5), 2.0),
+    ("Micro virtuel", VIOLET, 2.0),
 ];
-const SIZE: Vec2 = vec2(1000.0, 688.0);
+const VIOLET: Color32 = Color32::from_rgb(0xC7, 0xA2, 0xF5);
+const SIZE: Vec2 = vec2(1000.0, 732.0);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Voice,
+    Fx,
+    Ear,
+}
+
+/// Two copies would send the voice twice to the same virtual microphone.
+/// A trial build may run beside the real one.
+fn instance() -> &'static str {
+    if option_env!("VELOURS_SOURCE").is_some() { "Velours-essai" } else { "Velours-mixeur" }
+}
 
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -183,7 +201,7 @@ struct App {
     threads: Vec<std::thread::JoinHandle<()>>,
     levels: [f32; 4],
     drawn: Instant,
-    ear_tab: bool,
+    tab: Tab,
     update: update::Shared,
     saved: (Instant, String),
 }
@@ -191,7 +209,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext, shared: Arc<Shared>) -> Self {
         dress(&cc.egui_ctx);
-        let threads = [engine::run, ears::run]
+        let threads = [engine::run, ears::run, nvidia::run]
             .into_iter()
             .map(|run| {
                 let shared = shared.clone();
@@ -200,7 +218,14 @@ impl App {
             .collect();
         let update = update::Shared::default();
         update::check(update.clone(), false);
-        App { shared, threads, levels: [0.0; 4], drawn: Instant::now(), ear_tab: cfg!(feature = "capture") && std::env::var_os("VELOURS_CASQUE").is_some(), update, saved: (Instant::now(), String::new()) }
+        tray::start(&cc.egui_ctx);
+        // Dev only: pictures of the other tabs.
+        let tab = match std::env::var("VELOURS_ONGLET").as_deref() {
+            Ok("effets") if cfg!(feature = "capture") => Tab::Fx,
+            Ok("casque") if cfg!(feature = "capture") => Tab::Ear,
+            _ => Tab::Voice,
+        };
+        App { shared, threads, levels: [0.0; 4], drawn: Instant::now(), tab, update, saved: (Instant::now(), String::new()) }
     }
 
     /// Saved as you go: Windows does not wait for the app when the PC is switched off.
@@ -219,12 +244,14 @@ impl App {
     fn header(&self, ui: &mut Ui) {
         let p = ui.painter().clone();
         p.text(pos2(28.0, 42.0), Align2::LEFT_CENTER, "Velours", semibold(25.0), TEXT);
-        let error = self.shared.error.lock().unwrap().clone().or(self.shared.ear_error.lock().unwrap().clone());
+        let shared = &self.shared;
+        let error = [&shared.error, &shared.ear_error, &shared.nvidia_error].into_iter().find_map(|e| e.lock().unwrap().clone());
         let stray = self.shared.devices.lock().unwrap().stray_default.clone();
         const SOUND: (&str, &str) = ("Réglages son", "ms-settings:sound");
         let (color, text, button) = match (error, stray) {
             (Some(e), _) if e.starts_with("VB-CABLE") => (RED, e, Some(("Installer", "https://vb-audio.com/Cable/"))),
             (Some(e), _) if e.contains("Voicemeeter (gratuit)") => (RED, e, Some(("Installer", "https://vb-audio.com/Voicemeeter/"))),
+            (Some(e), _) if e.starts_with("La Voix Studio") => (RED, e, Some(("Installer", "https://www.nvidia.com/broadcast-app/"))),
             (Some(e), _) => (RED, e, Some(SOUND)),
             (None, Some(name)) => {
                 let short = name.split(" (").next().unwrap_or(&name);
@@ -245,13 +272,13 @@ impl App {
     fn footer(&self, ui: &mut Ui) {
         use update::State;
         let state = self.update.lock().unwrap().clone();
-        let version = Rect::from_min_size(pos2(28.0, 645.0), vec2(112.0, 30.0));
+        let version = Rect::from_min_size(pos2(28.0, 689.0), vec2(112.0, 30.0));
         let busy = matches!(state, State::Checking | State::Downloading | State::Done);
         if pill(ui, version, &format!("Version {}", update::VERSION), false, PEACH) && !busy {
             update::check(self.update.clone(), true);
         }
-        let text = |text: &str| ui.painter().text(pos2(154.0, 660.0), Align2::LEFT_CENTER, text, regular(13.0), TEXT).right() + 16.0;
-        let button = |x: f32, label: &str| pill(ui, Rect::from_min_size(pos2(x, 645.0), vec2(112.0, 30.0)), label, true, PEACH);
+        let text = |text: &str| ui.painter().text(pos2(154.0, 704.0), Align2::LEFT_CENTER, text, regular(13.0), TEXT).right() + 16.0;
+        let button = |x: f32, label: &str| pill(ui, Rect::from_min_size(pos2(x, 689.0), vec2(112.0, 30.0)), label, true, PEACH);
         match state {
             State::Nothing => drop(ui.interact(version, ui.scope_id().with("version"), Sense::hover()).on_hover_text("Rechercher une mise à jour")),
             State::Checking => drop(text("Recherche d'une mise à jour…")),
@@ -267,32 +294,81 @@ impl App {
                     update::check(self.update.clone(), true);
                 }
             }
-            State::Done => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+            State::Done => {}
+        }
+        let cable = self.shared.settings.lock().unwrap().cable.clone();
+        let todo = ears::to_rename(&self.shared.devices.lock().unwrap(), &cable);
+        if !todo.is_empty() && pill(ui, Rect::from_min_size(pos2(716.0, 689.0), vec2(256.0, 30.0)), "Renommer en « Velours Micro »", false, PEACH) {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                *shared.ear_error.lock().unwrap() = ears::rename(todo).err().map(|e| format!("Windows a refusé de renommer : {e}"));
+                shared.rescan.store(true, Relaxed);
+            });
         }
     }
 
-    /// The frame shared by both tabs. Returns the area for the controls.
+    /// The frame shared by the tabs. Returns the area for the controls.
     fn panel(&mut self, ui: &mut Ui) -> Rect {
-        let panel = Rect::from_min_max(pos2(28.0, 76.0), pos2(588.0, 632.0));
+        let panel = Rect::from_min_max(pos2(28.0, 76.0), pos2(588.0, 676.0));
         ui.painter().rect_filled(panel, 16, PANEL);
-        let area = panel.shrink(24.0);
-        for (i, (label, ear)) in [("Ma voix", false), ("Mon casque", true)].into_iter().enumerate() {
-            let rect = Rect::from_min_size(area.left_top() + vec2(i as f32 * 122.0, 0.0), vec2(114.0, 30.0));
-            let r = ui.interact(rect, ui.scope_id().with(label), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            r.widget_info(|| WidgetInfo::selected(Role::Tab, true, self.ear_tab == ear, label));
-            let here = self.ear_tab == ear;
-            let color = if here || r.hovered() { TEXT } else { DIM };
-            let text = ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, semibold(18.0), color);
-            if here {
-                let line = Rect::from_min_size(pos2(text.left(), rect.bottom() + 1.0), vec2(text.width(), 3.0));
-                ui.painter().rect_filled(line, 1, if ear { CHANNELS[HEADSET].1 } else { PEACH });
-            }
-            focus_ring(ui, &r, rect, 4);
+        let bar = Rect::from_min_size(panel.min + vec2(24.0, 20.0), vec2(512.0, 40.0));
+        ui.painter().rect_filled(bar, 12, GROOVE);
+        let tabs = [("Ma voix", Tab::Voice, PEACH), ("Effets de voix", Tab::Fx, VIOLET), ("Mon casque", Tab::Ear, CHANNELS[HEADSET].1)];
+        let w = bar.width() / 3.0;
+        for (i, (label, tab, color)) in tabs.into_iter().enumerate() {
+            let rect = Rect::from_min_size(bar.min + vec2(i as f32 * w, 0.0), vec2(w, bar.height())).shrink(4.0);
+            // "Ma voix" is also the name of a fader: the same id would send the clicks there.
+            let r = ui.interact(rect, ui.scope_id().with(("tab", label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let here = self.tab == tab;
+            r.widget_info(|| WidgetInfo::selected(Role::Tab, true, here, label));
+            let (fill, text) = match (here, r.hovered()) {
+                (true, _) => (color, BG),
+                (false, true) => (RAISED, TEXT),
+                (false, false) => (GROOVE, TEXT),
+            };
+            ui.painter().rect_filled(rect, 9, fill);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, semibold(15.0), text);
+            focus_ring(ui, &r, rect, 9);
             if r.clicked() {
-                self.ear_tab = ear;
+                self.tab = tab;
             }
         }
-        area
+        Rect::from_min_max(panel.min + vec2(24.0, 72.0), panel.max - vec2(24.0, 20.0))
+    }
+
+    fn monitor_pill(ui: &Ui, area: Rect, s: &mut Settings) {
+        let rect = Rect::from_min_size(pos2(area.right() - 108.0, area.top()), vec2(108.0, 30.0));
+        if pill(ui, rect, "M'entendre", s.monitor, CHANNELS[HEADSET].1) {
+            s.monitor = !s.monitor;
+        }
+    }
+
+    fn fx_panel(&self, ui: &mut Ui, area: Rect, s: &mut Settings) {
+        Self::monitor_pill(ui, area, s);
+        let note = "Ils s'ajoutent à ton style de voix. « Aucun » les enlève.";
+        ui.painter().text(area.left_top() + vec2(0.0, 15.0), Align2::LEFT_CENTER, note, regular(13.0), DIM);
+        let f = &mut s.fx;
+        Self::preset_pills(ui, area, &FX_PRESETS, f, VIOLET);
+        let color = if *f == FX_PRESETS[0].1 { DIM } else { VIOLET };
+        let cell = |col, row: f32| Self::cell(area, col, row - 1.45);
+        let pct = |x: f32| format!("{:.0} %", x * 100.0);
+        let shown = [f.tune, f.robot, f.choir, f.radio, f.echo, f.reverb, f.room].map(pct);
+        let [tune, robot, choir, radio, echo, reverb, room] = shown;
+        slider(ui, cell(0.0, 0.0), "Autotune", &mut f.tune, 0.0, tune, false, color);
+        let mut key = f.key / 12.0;
+        slider(ui, cell(1.0, 0.0), "Notes de l'autotune", &mut key, 0.0, f.key_name(), false, color);
+        f.key = (key * 12.0).round();
+        slider(ui, cell(0.0, 1.0), "Réverb", &mut f.reverb, 0.0, reverb, false, color);
+        slider(ui, cell(1.0, 1.0), "Taille de la salle", &mut f.room, 0.5, room, false, color);
+        slider(ui, cell(0.0, 2.0), "Écho", &mut f.echo, 0.0, echo, false, color);
+        let time = format!("{:.0} ms", f.echo_ms());
+        slider(ui, cell(1.0, 2.0), "Temps de l'écho", &mut f.time, 0.4, time, false, color);
+        slider(ui, cell(0.0, 3.0), "Chorale", &mut f.choir, 0.0, choir, false, color);
+        slider(ui, cell(1.0, 3.0), "Robot", &mut f.robot, 0.0, robot, false, color);
+        slider(ui, cell(0.0, 4.0), "Téléphone, mégaphone", &mut f.radio, 0.0, radio, false, color);
+        let mut pitch = f.pitch / 24.0 + 0.5;
+        slider(ui, cell(1.0, 4.0), "Grave ou aigu", &mut pitch, 0.5, if f.pitch == 0.0 { "normale".into() } else { format!("{:+.0}", f.pitch) }, true, color);
+        f.pitch = ((pitch - 0.5) * 24.0).round();
     }
 
     fn preset_pills<T: PartialEq + Copy>(ui: &Ui, area: Rect, presets: &[(&str, T)], now: &mut T, color: Color32) {
@@ -342,13 +418,19 @@ impl App {
     }
 
     fn voice_panel(&self, ui: &mut Ui, area: Rect, s: &mut Settings) {
-        let v = &mut s.voice;
-        let button = |right: f32, w: f32| Rect::from_min_size(pos2(area.right() - right - w, area.top()), vec2(w, 30.0));
-        if pill(ui, button(116.0, 84.0), "Effets", v.on, PEACH) {
-            v.on = !v.on;
+        Self::monitor_pill(ui, area, s);
+        let button = |x: f32, w: f32| Rect::from_min_size(pos2(area.left() + x, area.top()), vec2(w, 30.0));
+        let nvidia = match (s.nvidia, self.shared.nvidia_mic.lock().unwrap().is_some()) {
+            (true, false) => "Démarrage…",
+            _ => "Voix Studio NVIDIA",
+        };
+        if pill(ui, button(0.0, 176.0), nvidia, s.nvidia, Color32::from_rgb(0x9A, 0xD9, 0x4F)) {
+            s.nvidia = !s.nvidia;
+            self.shared.nvidia_error.lock().unwrap().take();
         }
-        if pill(ui, button(0.0, 108.0), "M'entendre", s.monitor, CHANNELS[HEADSET].1) {
-            s.monitor = !s.monitor;
+        let v = &mut s.voice;
+        if pill(ui, button(296.0, 100.0), if v.on { "Activé" } else { "Activer" }, v.on, PEACH) {
+            v.on = !v.on;
         }
         Self::preset_pills(ui, area, &PRESETS, v, PEACH);
         let auto_tone = self.shared.auto_tone.each_ref().map(|db| f32::from_bits(db.load(Relaxed)));
@@ -385,7 +467,7 @@ impl App {
         let x = 616.0 + 89.0 * ch as f32 + 44.5;
         let p = ui.painter();
         p.text(pos2(x, 88.0), Align2::CENTER_CENTER, name, semibold(13.0), TEXT);
-        let track = Rect::from_center_size(pos2(x - 7.0, 254.0), vec2(8.0, 288.0));
+        let track = Rect::from_center_size(pos2(x - 7.0, 276.0), vec2(8.0, 332.0));
         let mut value = s.volume[ch] / max;
         let (r, changed) =
             drag(ui, track.expand2(vec2(16.0, 6.0)), name, &mut value, 1.0 / max, |p| (track.bottom() - p.y) / track.height());
@@ -405,8 +487,8 @@ impl App {
         let k = Rect::from_center_size(pos2(track.center().x, y.clamp(track.top() + 8.0, track.bottom() - 8.0)), vec2(34.0, 16.0));
         knob(ui, k, r.dragged() || r.hovered());
         focus_ring(ui, &r, k, 6);
-        p.text(pos2(x, 422.0), Align2::CENTER_CENTER, format!("{:.0} %", s.volume[ch] * 100.0), regular(14.0), DIM);
-        let rect = Rect::from_center_size(pos2(x, 454.0), vec2(74.0, 32.0));
+        p.text(pos2(x, 466.0), Align2::CENTER_CENTER, format!("{:.0} %", s.volume[ch] * 100.0), regular(14.0), DIM);
+        let rect = Rect::from_center_size(pos2(x, 498.0), vec2(74.0, 32.0));
         if pill(ui, rect, if s.mute[ch] { "Coupé" } else { "Couper" }, s.mute[ch], RED) {
             s.mute[ch] = !s.mute[ch];
         }
@@ -422,7 +504,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let y = 502.0 + 46.0 * i as f32;
+            let y = 546.0 + 46.0 * i as f32;
             ui.painter().text(pos2(620.0, y + 15.0), Align2::LEFT_CENTER, label, regular(14.0), DIM);
             let rect = Rect::from_min_size(pos2(716.0, y), vec2(256.0, 30.0));
             ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
@@ -442,6 +524,23 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is hidden.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        match *self.update.lock().unwrap() {
+            update::State::Done if !tray::LEAVING.load(Relaxed) => tray::quit(ctx),
+            update::State::Downloading => ctx.request_repaint_after(Duration::from_millis(200)),
+            _ => {}
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !tray::LEAVING.load(Relaxed) && tray::ready() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if !std::mem::replace(&mut self.shared.settings.lock().unwrap().tray_told, true) {
+                tray::explain();
+            }
+            self.save(true);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         // Every mouse move asks for a redraw, up to 1000 a second. 60 are plenty.
         std::thread::sleep(Duration::from_millis(16).saturating_sub(self.drawn.elapsed()));
@@ -456,10 +555,10 @@ impl eframe::App for App {
         let before = self.shared.settings.lock().unwrap().clone();
         let mut s = before.clone();
         let area = self.panel(ui);
-        if self.ear_tab {
-            self.ear_panel(ui, area, &mut s);
-        } else {
-            self.voice_panel(ui, area, &mut s);
+        match self.tab {
+            Tab::Voice => self.voice_panel(ui, area, &mut s),
+            Tab::Fx => self.fx_panel(ui, area, &mut s),
+            Tab::Ear => self.ear_panel(ui, area, &mut s),
         }
         self.footer(ui);
         for ch in [VOICE, PC, HEADSET, VIRTUAL] {
@@ -478,6 +577,9 @@ impl eframe::App for App {
                 new.clone_from(live);
             }
         }
+        if s.nvidia == before.nvidia {
+            s.nvidia = live.nvidia;
+        }
         *live = s;
         drop(live);
         self.save(false);
@@ -490,6 +592,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        tray::remove();
         self.shared.quit.store(true, Relaxed);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -532,12 +635,10 @@ fn main() -> eframe::Result {
         (Some("--apres"), Some(pid)) => wait_for_exit(pid, 15_000),
         _ => {}
     }
-    // Two copies would send the voice twice to the same virtual microphone.
-    // A trial build may run beside the real one.
-    let name = if option_env!("VELOURS_SOURCE").is_some() { "Velours-essai" } else { "Velours-mixeur" };
     let _only_one = unsafe {
-        let mutex = windows::Win32::System::Threading::CreateMutexW(None, true, &windows::core::HSTRING::from(name));
+        let mutex = windows::Win32::System::Threading::CreateMutexW(None, true, &windows::core::HSTRING::from(instance()));
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            tray::wake_the_other();
             return Ok(());
         }
         mutex
@@ -571,7 +672,7 @@ mod tests {
         fn new() -> Self {
             let ctx = Context::default();
             dress(&ctx);
-            let app = App { shared: Arc::new(Shared::new(Settings::default())), threads: vec![], levels: [0.0; 4], drawn: Instant::now(), ear_tab: false, update: Default::default(), saved: (Instant::now(), String::new()) };
+            let app = App { shared: Arc::new(Shared::new(Settings::default())), threads: vec![], levels: [0.0; 4], drawn: Instant::now(), tab: Tab::Voice, update: Default::default(), saved: (Instant::now(), String::new()) };
             let mut desk = Desk { ctx, app, time: 0.0 };
             desk.frame(vec![]);
             desk.frame(vec![]);
@@ -605,58 +706,97 @@ mod tests {
     fn controls_do_what_they_say() {
         let mut desk = Desk::new();
         for (i, (name, preset)) in PRESETS.iter().enumerate() {
-            let got = desk.click(100.0 + 104.0 * (i % 5) as f32, 164.0 + 40.0 * (i / 5) as f32).voice;
+            let got = desk.click(100.0 + 104.0 * (i % 5) as f32, 208.0 + 40.0 * (i / 5) as f32).voice;
             assert_eq!(got, *preset, "{name}");
         }
-        let radio = desk.click(308.0, 164.0).voice;
+        let radio = desk.click(308.0, 208.0).voice;
         assert_eq!(radio, PRESETS[2].1);
-        let bass = desk.drag(pos2(180.0, 403.0), pos2(292.0, 403.0)).voice;
+        let bass = desk.drag(pos2(180.0, 447.0), pos2(292.0, 447.0)).voice;
         assert_eq!(bass, Voice { bass: 1.0, ..radio });
-        assert_eq!(desk.drag(pos2(172.0, 523.0), pos2(52.0, 523.0)).voice.pitch, -6.0);
-        assert_eq!(desk.drag(pos2(444.0, 523.0), pos2(564.0, 523.0)).voice.soft_s, 1.0);
-        assert_eq!(desk.drag(pos2(172.0, 583.0), pos2(52.0, 583.0)).voice.studio, 0.0);
-        assert_eq!(desk.drag(pos2(444.0, 583.0), pos2(324.0, 583.0)).voice.clean, 0.0);
-        assert!(!desk.click(406.0, 115.0).voice.on);
-        assert!(desk.click(510.0, 115.0).monitor);
-        assert_eq!(desk.click(660.5, 454.0).mute, [true, true, false, false]);
-        assert!(!desk.click(749.5, 454.0).mute[PC]);
+        assert_eq!(desk.drag(pos2(172.0, 567.0), pos2(52.0, 567.0)).voice.pitch, -6.0);
+        assert_eq!(desk.drag(pos2(444.0, 567.0), pos2(564.0, 567.0)).voice.soft_s, 1.0);
+        assert_eq!(desk.drag(pos2(172.0, 627.0), pos2(52.0, 627.0)).voice.studio, 0.0);
+        assert_eq!(desk.drag(pos2(444.0, 627.0), pos2(324.0, 627.0)).voice.clean, 0.0);
+        assert!(!desk.click(398.0, 159.0).voice.on);
+        assert!(desk.click(510.0, 159.0).monitor);
+        assert_eq!(desk.click(660.5, 498.0).mute, [true, true, false, false]);
+        assert!(!desk.click(749.5, 498.0).mute[PC]);
 
-        let s = desk.drag(pos2(653.5, 254.0), pos2(653.5, 398.0));
+        let s = desk.drag(pos2(653.5, 276.0), pos2(653.5, 442.0));
         assert_eq!((s.volume[VOICE], s.volume[VIRTUAL]), (0.0, 1.0));
         assert!(!desk.app.shared.headset_touched.load(Relaxed));
-        assert_eq!(desk.drag(pos2(831.5, 118.0), pos2(831.5, 254.0)).volume[HEADSET], 0.5);
+        assert_eq!(desk.drag(pos2(831.5, 118.0), pos2(831.5, 276.0)).volume[HEADSET], 0.5);
         assert!(desk.app.shared.headset_touched.load(Relaxed));
     }
 
     #[test]
     fn headset_tab_has_its_own_settings() {
         let mut desk = Desk::new();
-        let voice = desk.click(219.0, 115.0).voice;
+        let voice = desk.click(478.0, 116.0).voice;
         for (i, (name, preset)) in EAR_PRESETS.iter().enumerate() {
-            let got = desk.click(100.0 + 104.0 * (i % 5) as f32, 164.0 + 40.0 * (i / 5) as f32);
+            let got = desk.click(100.0 + 104.0 * (i % 5) as f32, 208.0 + 40.0 * (i / 5) as f32);
             assert_eq!((got.ear, got.voice), (*preset, voice), "{name}");
         }
-        assert_eq!(desk.drag(pos2(172.0, 403.0), pos2(292.0, 403.0)).ear.bass, 1.0);
-        assert_eq!(desk.drag(pos2(444.0, 463.0), pos2(324.0, 463.0)).ear.treble, -1.0);
-        assert!(!desk.click(510.0, 115.0).ear.on);
+        assert_eq!(desk.drag(pos2(172.0, 447.0), pos2(292.0, 447.0)).ear.bass, 1.0);
+        assert_eq!(desk.drag(pos2(444.0, 507.0), pos2(324.0, 507.0)).ear.treble, -1.0);
+        assert!(!desk.click(510.0, 159.0).ear.on);
         assert!(!desk.app.shared.settings.lock().unwrap().monitor);
+    }
+
+    #[test]
+    fn effects_tab_adds_to_the_voice() {
+        let mut desk = Desk::new();
+        let voice = desk.click(308.0, 116.0).voice;
+        for (i, (name, preset)) in FX_PRESETS.iter().enumerate() {
+            let got = desk.click(100.0 + 104.0 * (i % 5) as f32, 208.0 + 40.0 * (i / 5) as f32);
+            assert_eq!((got.fx, got.voice), (*preset, voice), "{name}");
+        }
+        desk.click(100.0, 208.0);
+        let full = |x: f32, row: f32| (pos2(x, 360.0 + 60.0 * row), pos2(x + 130.0, 360.0 + 60.0 * row));
+        let mut to = |x, row| { let (a, b) = full(x, row); desk.drag(a, b).fx };
+        assert_eq!(to(172.0, 0.0).tune, 1.0);
+        assert_eq!(to(444.0, 0.0).key, 12.0);
+        assert_eq!(to(172.0, 1.0).reverb, 1.0);
+        assert_eq!(to(172.0, 2.0).echo, 1.0);
+        assert_eq!(to(444.0, 3.0).robot, 1.0);
+        assert_eq!(to(444.0, 4.0).pitch, 12.0);
+    }
+
+    #[test]
+    fn every_tab_can_be_reached_from_every_other() {
+        let mut desk = Desk::new();
+        let tabs = [(137.0, Tab::Voice), (308.0, Tab::Fx), (478.0, Tab::Ear)];
+        for (from, _) in tabs {
+            for (to, tab) in tabs {
+                desk.click(from, 116.0);
+                desk.click(to, 116.0);
+                assert_eq!(desk.app.tab, tab, "from {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn nvidia_button_asks_for_studio_voice() {
+        let mut desk = Desk::new();
+        assert!(desk.click(140.0, 159.0).nvidia);
+        assert!(!desk.click(140.0, 159.0).nvidia);
     }
 
     #[test]
     fn version_button_looks_for_an_update() {
         let mut desk = Desk::new();
         *desk.app.update.lock().unwrap() = update::State::Downloading;
-        desk.click(84.0, 660.0);
+        desk.click(84.0, 704.0);
         assert_eq!(*desk.app.update.lock().unwrap(), update::State::Downloading, "never twice at once");
         *desk.app.update.lock().unwrap() = update::State::Nothing;
-        desk.click(84.0, 660.0);
+        desk.click(84.0, 704.0);
         assert_ne!(*desk.app.update.lock().unwrap(), update::State::Nothing);
     }
 
     #[test]
     fn sliders_work_from_the_keyboard() {
         let mut desk = Desk::new();
-        let before = desk.click(172.0, 523.0).voice.pitch;
+        let before = desk.click(172.0, 567.0).voice.pitch;
         let key = Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
         desk.frame(vec![key]);
         assert!(desk.app.shared.settings.lock().unwrap().voice.pitch < before);

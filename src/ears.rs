@@ -4,7 +4,8 @@
 //! effects and plays the result in the headset. While that lasts the virtual output is the
 //! Windows default, so everything here makes sure the real one always comes back.
 use crate::dsp::{EarChain, Frame};
-use crate::engine::{Res, Shared, Sink, Source, is_virtual, list, on, real_time, settings_dir};
+use crate::engine::{Devices, Res, Shared, Sink, Source, is_virtual, list, on, real_time, settings_dir};
+use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -15,10 +16,13 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{ERole, eCommunications, eConsole, eMultimedia};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
-use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, w};
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, w};
 
 /// The interface behind the Windows sound settings. Microsoft does not document it, but it has
-/// not changed since Windows 7. Only the last method is used; the others keep its position.
+/// not changed since Windows 7. Only the last two methods are used; the others keep their position.
 #[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
 unsafe trait IPolicyConfig: windows_core::IUnknown {
     unsafe fn get_mix_format(&self) -> HRESULT;
@@ -30,7 +34,7 @@ unsafe trait IPolicyConfig: windows_core::IUnknown {
     unsafe fn get_share_mode(&self) -> HRESULT;
     unsafe fn set_share_mode(&self) -> HRESULT;
     unsafe fn get_property_value(&self) -> HRESULT;
-    unsafe fn set_property_value(&self) -> HRESULT;
+    unsafe fn set_property_value(&self, id: PCWSTR, effects: BOOL, key: *const PROPERTYKEY, value: *const PROPVARIANT) -> HRESULT;
     unsafe fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
 const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -41,6 +45,44 @@ fn set_default(id: &str, role: ERole) -> Res<()> {
     unsafe {
         let policy: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)?;
         policy.set_default_endpoint(PCWSTR(HSTRING::from(id).as_ptr()), role).ok()?;
+    }
+    Ok(())
+}
+
+/// A virtual device of its own would need a driver signed by Microsoft. Windows can rename the
+/// ones of VB-CABLE and Voicemeeter instead, as its own sound settings do.
+pub const MIC_NAME: &str = "Velours Micro";
+const HEADSET_NAME: &str = "Velours Casque";
+
+/// The virtual devices still under their original name, with the one to give them.
+pub fn to_rename(devices: &Devices, cable: &Option<String>) -> Vec<(String, &'static str)> {
+    let starting = |list: &[(String, String)], start: &str| list.iter().find(|(_, n)| n.starts_with(start)).map(|(id, _)| id.clone());
+    let borrowed = landing(&devices.outputs, cable).filter(|id| devices.outputs.iter().any(|(i, n)| i == id && !n.starts_with(HEADSET_NAME)));
+    [
+        (starting(&devices.inputs, "CABLE Output"), MIC_NAME),
+        (starting(&devices.outputs, "CABLE Input"), MIC_NAME),
+        (borrowed, HEADSET_NAME),
+    ]
+    .into_iter()
+    .filter_map(|(id, name)| Some((id?, name)))
+    .collect()
+}
+
+pub fn rename(devices: Vec<(String, &'static str)>) -> Res<()> {
+    const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+    let _ = wasapi::initialize_mta().ok();
+    for (id, name) in devices {
+        let (id, name) = (HSTRING::from(id), HSTRING::from(name));
+        // The ready-made conversion gives a BSTR, which Windows stores but cannot show as a name.
+        // Never dropped: it only borrows `name`.
+        let mut value = ManuallyDrop::new(PROPVARIANT::default());
+        unsafe {
+            let inner = &mut value.Anonymous.Anonymous;
+            inner.vt = VT_LPWSTR;
+            inner.Anonymous.pwszVal = PWSTR(name.as_ptr().cast_mut());
+            let policy: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)?;
+            policy.set_property_value(PCWSTR(id.as_ptr()), false.into(), &NAME, &*value).ok()?;
+        }
     }
     Ok(())
 }
@@ -249,6 +291,49 @@ mod tests {
         assert_eq!(landing(&outputs, &cable), None);
         outputs.extend(named(&["Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]));
         assert!(landing(&outputs, &cable).unwrap().starts_with("Voicemeeter Input"));
+    }
+
+    #[test]
+    fn renames_only_the_devices_velours_uses_and_only_once() {
+        let named = |names: &[&str]| names.iter().map(|n| (n.to_string(), n.to_string())).collect::<Vec<_>>();
+        let before = Devices {
+            inputs: named(&["Microphone (Demo)", "CABLE Output (VB-Audio Virtual Cable)", "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)"]),
+            outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", "Casque (Demo)"]),
+            stray_default: None,
+        };
+        let cable = Some("CABLE Input (VB-Audio Virtual Cable)".to_string());
+        let found: Vec<_> = to_rename(&before, &cable).into_iter().map(|(id, n)| (id.split(" (").next().unwrap().to_string(), n)).collect();
+        assert_eq!(found, [("CABLE Output".into(), MIC_NAME), ("CABLE Input".into(), MIC_NAME), ("Voicemeeter Input".into(), HEADSET_NAME)]);
+
+        let after = Devices {
+            inputs: named(&["Velours Micro (VB-Audio Virtual Cable)"]),
+            outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "Velours Micro (VB-Audio Virtual Cable)", "Velours Casque (VB-Audio Voicemeeter VAIO)"]),
+            stray_default: None,
+        };
+        let cable = Some("Velours Micro (VB-Audio Virtual Cable)".to_string());
+        assert_eq!(to_rename(&after, &cable), []);
+        assert!(landing(&after.outputs, &cable).unwrap().starts_with(HEADSET_NAME));
+        assert_eq!(to_rename(&Devices { inputs: vec![], outputs: named(&["Casque (Demo)"]), stray_default: None }, &None), []);
+    }
+
+    /// Does what the button does, on the real devices.
+    #[test]
+    #[ignore = "renames the virtual devices of this PC"]
+    fn live_rename() {
+        let _ = wasapi::initialize_mta().ok();
+        let all = DeviceEnumerator::new().unwrap();
+        let look = || Devices { inputs: list(&all, Direction::Capture).unwrap(), outputs: list(&all, Direction::Render).unwrap(), stray_default: None };
+        let cable = |d: &Devices| d.outputs.iter().find(|(_, n)| n.starts_with("CABLE Input") || n.starts_with(MIC_NAME)).map(|(id, _)| id.clone());
+        let devices = look();
+        let todo = to_rename(&devices, &cable(&devices));
+        println!("RENAME {todo:?}: {:?}", rename(todo.clone()).map_err(|e| e.to_string()));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let devices = look();
+        for (id, name) in todo {
+            let shown = devices.inputs.iter().chain(&devices.outputs).find(|(i, _)| *i == id).unwrap().1.clone();
+            println!("RENAME now: {shown}");
+            assert!(shown.starts_with(name) && is_virtual(&shown));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use crate::dsp::{Chain, Drift, Ear, Frame, Limiter, Voice};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use crate::fx::{Fx, FxChain};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -35,6 +36,11 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub struct Settings {
     pub voice: Voice,
     pub ear: Ear,
+    pub fx: Fx,
+    /// NVIDIA Studio Voice, on the graphics card.
+    pub nvidia: bool,
+    /// Whether the user knows that closing the window leaves the app running.
+    pub tray_told: bool,
     /// 1.0 is unchanged. The headset entry mirrors the Windows volume of that device.
     pub volume: [f32; 4],
     pub mute: [bool; 4],
@@ -49,6 +55,9 @@ impl Default for Settings {
         Settings {
             voice: Voice::default(),
             ear: Ear::default(),
+            fx: Fx::default(),
+            nvidia: false,
+            tray_told: false,
             volume: [1.0; 4],
             // PC sound starts muted: on a call, friends would hear themselves back.
             mute: [false, true, false, false],
@@ -73,6 +82,9 @@ pub struct Shared {
     pub devices: Mutex<Devices>,
     pub error: Mutex<Option<String>>,
     pub ear_error: Mutex<Option<String>>,
+    pub nvidia_error: Mutex<Option<String>>,
+    /// The microphone made by NVIDIA Broadcast, while it replaces the real one.
+    pub nvidia_mic: Mutex<Option<String>>,
     /// Highest level since the window last looked, as f32 bits (they sort like the floats).
     pub peaks: [AtomicU32; 4],
     /// What the automatic tone is doing right now, in dB as f32 bits, for the curve on screen.
@@ -89,6 +101,8 @@ impl Shared {
             devices: Mutex::default(),
             error: Mutex::new(None),
             ear_error: Mutex::new(None),
+            nvidia_error: Mutex::new(None),
+            nvidia_mic: Mutex::new(None),
             peaks: Default::default(),
             auto_tone: Default::default(),
             headset_touched: AtomicBool::new(false),
@@ -184,8 +198,13 @@ fn scan(shared: &Shared, all: &DeviceEnumerator) -> Res<()> {
     s.mic = choose(&s.mic, &inputs, &default(Direction::Capture), &["micro", "mic"]);
     s.headset = choose(&s.headset, &outputs, &default_out, &["casque", "headphone", "headset", "écouteur"]);
     if !outputs.iter().any(|(id, _)| Some(id) == s.cable.as_ref()) {
-        s.cable = outputs.iter().find(|(_, n)| n.starts_with("CABLE Input")).map(|(id, _)| id.clone());
+        s.cable = outputs.iter().find(|(_, n)| n.starts_with("CABLE Input") || n.starts_with(crate::ears::MIC_NAME)).map(|(id, _)| id.clone());
     }
+    let mut nvidia = shared.nvidia_mic.lock().unwrap();
+    if !inputs.iter().any(|(id, _)| Some(id) == nvidia.as_ref()) {
+        *nvidia = None;
+    }
+    drop(nvidia);
     let stray_default = outputs
         .iter()
         .filter(|_| !s.ear.on)
@@ -356,7 +375,7 @@ fn peak_of(block: &[Frame]) -> f32 {
 fn session(shared: &Shared) -> Res<()> {
     let all = DeviceEnumerator::new()?;
     scan(shared, &all)?;
-    let picked = |s: &Settings| (s.mic.clone(), s.headset.clone(), s.cable.clone());
+    let picked = |s: &Settings| (shared.nvidia_mic.lock().unwrap().clone().or(s.mic.clone()), s.headset.clone(), s.cable.clone());
     let opened = picked(&shared.settings.lock().unwrap());
     let (mic, headset, cable) = &opened;
 
@@ -378,6 +397,7 @@ fn session(shared: &Shared) -> Res<()> {
     shared.error.lock().unwrap().clone_from(&no_cable);
 
     let mut chain = Chain::new(shared.settings.lock().unwrap().voice);
+    let mut fx = FxChain::new(shared.settings.lock().unwrap().fx);
     let mut limiter = Limiter::new();
     let (mut voice, mut mix): (Vec<f32>, Vec<Frame>) = (vec![], vec![]);
     // Volumes glide to their new value over a block, otherwise moving a fader crackles.
@@ -413,6 +433,8 @@ fn session(shared: &Shared) -> Res<()> {
         }
         chain.set(s.voice);
         chain.run(&mut voice);
+        fx.set(s.fx);
+        fx.run(&mut voice);
         shared.auto_tone.iter().zip(chain.tone_db).for_each(|(seen, db)| seen.store(db.to_bits(), Relaxed));
 
         let from = level;
@@ -514,7 +536,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| run(&shared));
             let all = DeviceEnumerator::new().unwrap();
-            let (id, _) = list(&all, Direction::Capture).unwrap().into_iter().find(|(_, n)| n.starts_with("CABLE Output")).unwrap();
+            let (id, _) = list(&all, Direction::Capture).unwrap().into_iter().find(|(_, n)| n.starts_with("CABLE Output") || n.starts_with(crate::ears::MIC_NAME)).unwrap();
             let mut far_end = Source::open(all.get_device(&id).unwrap().get_iaudioclient().unwrap(), 1).unwrap();
             let mut listen = |what: &str, seconds: usize| {
                 DROPOUTS.store(0, Relaxed);

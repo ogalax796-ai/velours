@@ -31,7 +31,7 @@ fn source() -> Option<String> {
 }
 
 /// Windows ships curl; it handles certificates, proxies and redirects.
-fn curl(url: &str, seconds: &str) -> Command {
+pub fn curl(url: &str, seconds: &str) -> Command {
     const NO_WINDOW: u32 = 0x0800_0000;
     let mut c = Command::new("curl.exe");
     c.args(["-fsSL", "--max-time", seconds, url]).creation_flags(NO_WINDOW);
