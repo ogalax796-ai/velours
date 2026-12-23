@@ -1,8 +1,9 @@
 //! The sound of the PC, tuned inside the headset, and the devices Windows uses by default.
 use crate::bridge::HEADSET;
 use crate::direct::{self, Link};
-use crate::dsp::{EarChain, Frame};
-use crate::engine::{Clock, Devices, Res, Shared, is_virtual, list, on, real_time, settings_dir};
+use crate::dsp::Frame;
+use crate::engine::{Clock, Devices, Res, Shared, is_virtual, list, loudest, on, real_time, settings_dir};
+use crate::headset::EarChain;
 use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -213,9 +214,9 @@ fn session(shared: &Shared, headset: &str) -> Res<()> {
     let mut chain = EarChain::new(shared.settings.lock().unwrap().ear);
     let (mut block, mut tick): (Vec<Frame>, u32) = (vec![], 0);
     while !shared.quit.load(Relaxed) {
-        let (ear, cinema, same) = {
+        let (ear, same) = {
             let s = shared.settings.lock().unwrap();
-            (s.ear, s.cinema, s.headset.as_deref() == Some(headset))
+            (s.ear, s.headset.as_deref() == Some(headset))
         };
         if !ear.on || !same || shared.no_link.load(Relaxed) || (tick % 300 == 299 && !direct::ready(headset)) {
             return Ok(());
@@ -223,10 +224,12 @@ fn session(shared: &Shared, headset: &str) -> Res<()> {
         on(&device, clock.beat(100))?;
         tick = tick.wrapping_add(1);
         if link.listen(&mut block) && !block.is_empty() {
+            let middle = |block: &[Frame]| -> Vec<f32> { block.iter().map(|f| (f[0] + f[1]) / 2.0).collect() };
+            let before = middle(&block);
             chain.set(ear);
-            chain.cinema = cinema;
             chain.run(&mut block);
             link.answer(&block);
+            shared.tap(HEADSET, loudest(&before), [&before, &middle(&block)]);
         }
         shared.linked[HEADSET].store(link.live(), Relaxed);
         if tick % 100 == 0 {
@@ -250,8 +253,8 @@ fn leave_old_output(all: &DeviceEnumerator, headset: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::{EAR_PRESETS, Ear};
     use crate::engine::{Settings, Source};
+    use crate::headset::{EAR_PRESETS, Ear};
 
     #[test]
     fn renames_only_the_devices_velours_uses_and_only_once() {
@@ -410,8 +413,7 @@ mod tests {
             shared.settings.lock().unwrap().ear = Ear { bass: 1.0, ..wide };
             let bass = play("bass at full");
             {
-                let mut s = shared.settings.lock().unwrap();
-                (s.cinema, s.ear) = (true, EAR_PRESETS[0].1);
+                shared.settings.lock().unwrap().ear = Ear { cinema: 1.0, ..EAR_PRESETS[0].1 };
             }
             let cinema = play("cinema");
             shared.settings.lock().unwrap().ear.on = false;

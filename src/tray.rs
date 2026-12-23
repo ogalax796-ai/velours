@@ -1,11 +1,12 @@
 //! The small icon next to the clock. Closing the window only hides it: the sound carries on, and
 //! this icon brings the window back or really quits.
 use crate::engine::Res;
-use eframe::egui::{Context, ViewportCommand};
+use eframe::egui::{Context, Id, ViewportCommand};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -28,8 +29,17 @@ fn class() -> HSTRING {
     crate::instance().into()
 }
 
+/// Whether the window is out of sight, with only the icon left.
+pub fn hidden(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp(Id::unique("hidden"))).unwrap_or(false)
+}
+pub fn hide(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("hidden"), on));
+}
+
 pub fn show() {
     if let Some(ctx) = CONTEXT.get() {
+        hide(ctx, false);
         for command in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] {
             ctx.send_viewport_cmd(command);
         }
@@ -53,8 +63,11 @@ fn icon(window: HWND) -> NOTIFYICONDATAW {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = FROM_ICON;
     write(&mut data.szTip, "Velours est en route");
-    // The icon embedded in the .exe.
-    data.hIcon = unsafe { GetModuleHandleW(None).and_then(|m| LoadIconW(Some(m.into()), PCWSTR(1 as _))) }.unwrap_or_default();
+    // The icon embedded in the .exe, drawn for this size.
+    data.hIcon = unsafe {
+        let [w, h] = [SM_CXSMICON, SM_CYSMICON].map(|m| GetSystemMetrics(m));
+        GetModuleHandleW(None).and_then(|m| LoadImageW(Some(m.into()), PCWSTR(1 as _), IMAGE_ICON, w, h, LR_SHARED)).map(|i| HICON(i.0)).unwrap_or_default()
+    };
     data
 }
 fn write(to: &mut [u16], text: &str) {
@@ -85,10 +98,9 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon(window));
             PostQuitMessage(0);
         },
+        (WM_TIMER, ..) => add(window),
         // Explorer restarted: every icon has to be put back.
-        (m, ..) if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => {
-            let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &icon(window)) };
-        }
+        (m, ..) if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => add(window),
         _ => return unsafe { DefWindowProcW(window, message, w, l) },
     }
     LRESULT(0)
@@ -112,6 +124,18 @@ fn menu(window: HWND) {
     let _ = open();
 }
 
+/// When the session opens, the taskbar may not be there yet: this tries again every second.
+fn add(window: HWND) {
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, &icon(window)).as_bool() {
+            WINDOW.store(window.0 as isize, Relaxed);
+            let _ = KillTimer(Some(window), 1);
+        } else {
+            SetTimer(Some(window), 1, 1000, None);
+        }
+    }
+}
+
 /// Starts the icon, on its own thread since it needs its own message loop.
 pub fn start(ctx: &Context) {
     let _ = CONTEXT.set(ctx.clone());
@@ -124,8 +148,7 @@ pub fn start(ctx: &Context) {
                 RegisterClassW(&kind);
                 TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
                 let window = CreateWindowExW(WINDOW_EX_STYLE(0), &class, &HSTRING::from(crate::update::VERSION), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(module.into()), None)?;
-                Shell_NotifyIconW(NIM_ADD, &icon(window)).ok()?;
-                WINDOW.store(window.0 as isize, Relaxed);
+                add(window);
                 let mut message = MSG::default();
                 while GetMessageW(&mut message, None, 0, 0).as_bool() {
                     DispatchMessageW(&message);
@@ -136,6 +159,33 @@ pub fn start(ctx: &Context) {
         let _ = run();
         WINDOW.store(0, Relaxed);
     });
+}
+
+/// Where Windows keeps the programs it starts with the session.
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Starts without its window.
+pub const DISCREET: &str = "--discret";
+
+fn start_command() -> Vec<u16> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    format!("\"{}\" {DISCREET}\0", exe.display()).encode_utf16().collect()
+}
+
+/// Whether this very file starts with Windows.
+pub fn starts_with_windows() -> bool {
+    let (mut kept, mut size) = ([0u16; 1024], 2048);
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Velours"), RRF_RT_REG_SZ, None, Some(kept.as_mut_ptr() as _), Some(&mut size)) };
+    read.is_ok() && kept.starts_with(&start_command())
+}
+pub fn start_with_windows(on: bool) {
+    let command = start_command();
+    let _ = unsafe {
+        if on {
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Velours"), REG_SZ.0, Some(command.as_ptr() as _), command.len() as u32 * 2)
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Velours"))
+        }
+    };
 }
 
 pub fn remove() {

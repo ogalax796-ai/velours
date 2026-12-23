@@ -1,6 +1,7 @@
 //! One-click update: compares `version.txt` in the public folder with this build, then swaps the .exe.
+use crate::actor;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -104,6 +105,37 @@ fn fetch(exe: &Path) -> Result<(), String> {
     })
 }
 
+/// Where the real voices are: kept on this PC, being fetched, or out of reach.
+pub static VOICES: Mutex<State> = Mutex::new(State::Nothing);
+
+/// Brings the real voices, once: from `dir` if they are already there, or from the public folder.
+pub fn voices(dir: PathBuf) {
+    *VOICES.lock().unwrap() = State::Downloading;
+    std::thread::spawn(move || {
+        let file = dir.join("vraies-voix.bin");
+        let kept = std::fs::read(&file).is_ok_and(actor::learn);
+        let brought = kept || fetch_voices().is_some_and(|all| {
+            // Without room on the disk they still speak, until Velours is closed.
+            let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, &all));
+            actor::learn(all)
+        });
+        *VOICES.lock().unwrap() = if brought {
+            State::Done
+        } else {
+            State::Failed("Les vraies voix n'ont pas pu être téléchargées. En attendant, c'est ta voix qui est transformée.".into())
+        };
+    });
+}
+fn fetch_voices() -> Option<Vec<u8>> {
+    let source = source()?;
+    let mut all = vec![];
+    for i in [1, 2] {
+        let part = curl(&format!("{source}/assets/vraies-voix.{i}.bin"), "300").output().ok()?;
+        all.extend(part.status.success().then_some(part.stdout)?);
+    }
+    Some(all)
+}
+
 pub fn clean_up() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("ancien"));
@@ -136,6 +168,28 @@ mod tests {
             install(state.clone());
             wait(State::Downloading);
         }
+    }
+    /// Without a server, with one, then from this PC.
+    #[test]
+    #[ignore = "needs a build with VELOURS_SOURCE, and a local server three seconds later"]
+    fn live_voices() {
+        let dir = std::env::temp_dir().join(format!("velours-voix-{}", std::process::id()));
+        let bring = || {
+            voices(dir.clone());
+            let start = std::time::Instant::now();
+            while *VOICES.lock().unwrap() == State::Downloading {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            println!("VOICES {:?} in {:.1} s", VOICES.lock().unwrap(), start.elapsed().as_secs_f32());
+        };
+        bring();
+        assert!(matches!(*VOICES.lock().unwrap(), State::Failed(_)) && !actor::ready() && !dir.exists());
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        bring();
+        assert!(*VOICES.lock().unwrap() == State::Done && actor::ready());
+        assert!(actor::learn(std::fs::read(dir.join("vraies-voix.bin")).unwrap()), "kept whole");
+        bring();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn ignores_anything_that_is_not_a_version_file() {
