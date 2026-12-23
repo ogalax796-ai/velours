@@ -517,26 +517,67 @@ impl Leveller {
     }
 }
 
-/// Headset chain: tone, width, levelling, then a limiter so that big boosts never crackle.
+/// Strong bass on its own path. A finished song already fills the whole scale, so boosting its
+/// lows with an equaliser alone forces everything else down. Here the lows are squeezed and
+/// rounded by themselves; the rounding adds harmonics, which small headphones play well.
+struct Bass {
+    /// Linkwitz-Riley split: two low-pass and two high-pass filters a side, which add back up flat.
+    split: [[Biquad; 4]; 2],
+    held: f32,
+}
+
+impl Bass {
+    const CROSS: f32 = 160.0;
+    const PEAK: f32 = 1.2;
+    const ROUND: f32 = 0.85;
+
+    fn new() -> Self {
+        let (low, high) = (Biquad::low_pass(Self::CROSS), Biquad::high_pass(Self::CROSS));
+        Bass { split: [[low, low, high, high]; 2], held: 1.0 }
+    }
+    /// `amount` fades it in, so that nothing changes without a boost.
+    fn run(&mut self, f: Frame, amount: f32, release: f32) -> Frame {
+        let [left, right] = [0, 1].map(|i| {
+            let [a, b, c, d] = &mut self.split[i];
+            (b.run(a.run(f[i])), d.run(c.run(f[i])))
+        });
+        let peak = left.0.abs().max(right.0.abs());
+        self.held = (self.held + (1.0 - self.held) * release).min(Self::PEAK / peak.max(Self::PEAK));
+        let side = |(low, high): (f32, f32), dry: f32| dry + (high + Self::ROUND * (low * self.held / Self::ROUND).tanh() - dry) * amount;
+        [side(left, f[0]), side(right, f[1])]
+    }
+}
+
+/// Untouched up to 0.75, then bends gently and never passes 0.98.
+fn round_off(x: f32) -> f32 {
+    const KNEE: f32 = 0.75;
+    let over = x.abs() - KNEE;
+    if over <= 0.0 { x } else { (KNEE + (0.98 - KNEE) * (over / (0.98 - KNEE)).tanh()).copysign(x) }
+}
+
+/// Headset chain: tone, width, levelling, bass, then a limiter so that big boosts never crackle.
 pub struct EarChain {
     ear: Ear,
     eq: [[Biquad; 4]; 2],
     level: Leveller,
-    limiter: Limiter,
+    bass: Bass,
+    hold: f32,
     room: f32,
 }
 
 impl EarChain {
+    const ROUNDED: f32 = 1.25;
+
     pub fn new(ear: Ear) -> Self {
-        EarChain { ear, eq: [ear.filters(); 2], level: Leveller::default(), limiter: Limiter::new(), room: Self::room(&ear) }
+        EarChain { ear, eq: [ear.filters(); 2], level: Leveller::default(), bass: Bass::new(), hold: 1.0, room: Self::room(&ear) }
     }
-    /// Turns down before a boost, by part of it: louder where asked, without leaning on the limiter.
+    /// Turns down a little before boosting the mids or highs. The bass has its own path.
     fn room(ear: &Ear) -> f32 {
-        let boost = [40.0, 120.0, 900.0, 2800.0, 12_000.0]
-            .map(|f| ear.filters().iter().map(|b| b.response_db(f)).sum::<f32>())
+        let boost = [900.0, 2800.0, 12_000.0]
+            .map(|f| ear.filters()[1..].iter().map(|b| b.response_db(f)).sum::<f32>())
             .into_iter()
             .fold(0.0, f32::max);
-        gain(-0.45 * boost)
+        gain(-0.2 * boost)
     }
     pub fn set(&mut self, ear: Ear) {
         if ear != self.ear {
@@ -548,20 +589,24 @@ impl EarChain {
         }
     }
     pub fn run(&mut self, block: &mut [Frame]) {
-        let steady = Steady::new(self.ear.steady);
+        let mut steady = Steady::new(self.ear.steady);
+        // The PC has no background noise to bring up: give back nearly all that levelling takes.
+        steady.makeup = (-6.0 - steady.threshold) * steady.slope * 0.8;
+        let (boost, release, recover) = ((self.ear.bass * 20.0).clamp(0.0, 1.0), smoothing(150.0), smoothing(50.0));
         for f in block.iter_mut() {
+            // Before the boost: more bass must not make the leveller turn everything down.
+            let level = if self.ear.steady > 0.0 { self.level.run(f[0].abs().max(f[1].abs()), &steady) } else { 1.0 };
             for (x, eq) in f.iter_mut().zip(&mut self.eq) {
-                *x = eq.iter_mut().fold(*x * self.room, |x, b| b.run(x));
+                *x = eq.iter_mut().fold(*x * self.room * level, |x, b| b.run(x));
             }
             let (mid, side) = ((f[0] + f[1]) / 2.0, (f[0] - f[1]) / 2.0 * (1.0 + self.ear.width));
-            *f = [mid + side, mid - side];
-            if self.ear.steady > 0.0 {
-                let gain = self.level.run(f[0].abs().max(f[1].abs()), &steady);
-                *f = f.map(|x| x * gain);
-            }
+            *f = self.bass.run([mid + side, mid - side], boost, release);
+            // Short peaks are rounded off, only what goes further turns the sound down for a moment.
+            let peak = f[0].abs().max(f[1].abs());
+            self.hold = (self.hold + (1.0 - self.hold) * recover).min(Self::ROUNDED / peak.max(Self::ROUNDED));
+            *f = f.map(|x| round_off(x * self.hold));
         }
-        self.limiter.run(block);
-        for z in self.eq.iter_mut().flatten().flat_map(|f| &mut f.z) {
+        for z in self.eq.iter_mut().flatten().chain(self.bass.split.iter_mut().flatten()).flat_map(|f| &mut f.z) {
             if z.abs() < 1e-15 {
                 *z = 0.0;
             }
@@ -792,6 +837,101 @@ mod tests {
     }
     /// Runs a raw f32 mono 48 kHz recording through every preset:
     /// `VELOURS_WAV=voice.f32 cargo test --release recording -- --ignored --nocapture`
+    /// Eight seconds that behave like a finished song: kick, bass line, chords, cymbals,
+    /// squeezed until it is `loud` (peaks at full scale, as on a record) or not.
+    fn song(loud: bool) -> Vec<Frame> {
+        let (mut seed, mut hiss) = (1u32, Biquad::high_pass(6000.0));
+        let saw = |f: f64, t: f64| ((f * t).fract() * 2.0 - 1.0) as f32;
+        let mut chords = [Biquad::high_pass(220.0), Biquad::low_pass(3000.0)];
+        let mut bass = [Biquad::low_pass(260.0); 2];
+        (0..48_000 * 8)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                let beat = (t * 2.0).fract() as f32 / 2.0;
+                let kick = (TAU * (48.0 * beat + 5.0 * (1.0 - (-beat * 30.0).exp()) / 1.5)).sin() * (-beat * 9.0).exp();
+                let note = [55.0, 65.4, 49.0, 73.4][(t as usize / 2) % 4];
+                let line = bass.iter_mut().fold(saw(note, t), |x, f| f.run(x));
+                let chord = chords.iter_mut().fold([4.0, 5.0, 6.0].map(|k| saw(note * k, t)).iter().sum::<f32>(), |x, f| f.run(x));
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let hat = hiss.run((seed >> 16) as f32 / 32768.0 - 1.0) * (-((t * 4.0).fract() as f32) * 8.0).exp();
+                let mix = 0.55 * kick + 0.35 * line + 0.16 * chord + 0.25 * hat;
+                let x = if loud { (mix * 1.9).tanh() * 0.98 } else { mix * 0.5 };
+                [x, x]
+            })
+            .collect()
+    }
+    /// Loudness as the ear hears it, then level of the lows (30-130 Hz) and of the rest (300 Hz up).
+    fn weigh(x: &[Frame]) -> [f32; 3] {
+        let through = |mut f: Vec<Biquad>| {
+            let y: Vec<f32> = x.iter().map(|x| f.iter_mut().fold(x[0], |x, f| f.run(x))).collect();
+            db((y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt())
+        };
+        [
+            through(vec![Biquad::high_pass(38.0), Biquad::shelf(1700.0, 4.0, true)]),
+            through(vec![Biquad::high_pass(30.0), Biquad::low_pass(130.0), Biquad::low_pass(130.0)]),
+            through(vec![Biquad::high_pass(300.0), Biquad::high_pass(300.0)]),
+        ]
+    }
+    fn compare(label: &str, x: &[Frame]) {
+        let before = weigh(x);
+        println!("BASS {label}: before {before:.1?}, peak {:.2}", x.iter().flatten().fold(0f32, |m, v| m.max(v.abs())));
+        let neutral = EAR_PRESETS[0].1;
+        for (name, ear) in [("50 %", Ear { bass: 0.5, ..neutral }), ("100 %", Ear { bass: 1.0, ..neutral })].into_iter().chain(EAR_PRESETS) {
+            let (mut y, mut chain) = (x.to_vec(), EarChain::new(ear));
+            y.chunks_mut(480).for_each(|b| chain.run(b));
+            let after = weigh(&y);
+            println!("BASS {name:13} loudness {:+5.1}  lows {:+5.1}  rest {:+5.1}  peak {:.2}", after[0] - before[0], after[1] - before[1], after[2] - before[2], y.iter().flatten().fold(0f32, |m, v| m.max(v.abs())));
+        }
+    }
+    #[test]
+    fn headset_bass_is_added_without_turning_the_rest_down() {
+        let lift = |bass: f32, loud: bool| {
+            let x = song(loud);
+            let (mut y, mut chain) = (x.clone(), EarChain::new(Ear { bass, ..EAR_PRESETS[0].1 }));
+            y.chunks_mut(480).for_each(|b| chain.run(b));
+            let (a, b) = (weigh(&x), weigh(&y));
+            [0, 1, 2].map(|i| b[i] - a[i])
+        };
+        // At a usual volume there is room for all of it.
+        let [loudness, lows, rest] = lift(0.8, false);
+        assert!(loudness > 5.0 && lows > 9.0 && rest > -0.5, "{loudness} {lows} {rest}");
+        // This song already fills the scale: something has to give, but never the overall volume.
+        let [loudness, lows, rest] = lift(0.8, true);
+        assert!(loudness > 1.0 && lows > 4.0 && rest > -3.0, "{loudness} {lows} {rest}");
+        // Each step of the slider is heard.
+        let steps = [0.0, 0.25, 0.5, 0.75, 1.0].map(|b| lift(b, false)[1]);
+        assert!(steps.windows(2).all(|w| w[1] > w[0] + 1.0), "{steps:?}");
+    }
+    /// How far a pure note is from staying pure, in dB, alone and under a strong bass.
+    #[test]
+    fn headset_bass_does_not_crackle() {
+        let at = |x: &[f32], f: f32| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, v) in x.iter().enumerate() {
+                let a = std::f64::consts::TAU * f as f64 * i as f64 / 48_000.0;
+                re += *v as f64 * a.cos();
+                im += *v as f64 * a.sin();
+            }
+            db((2.0 * (re * re + im * im).sqrt() / x.len() as f64) as f32)
+        };
+        for (level_in, wanted) in [(0.03, 40.0), (0.1, 26.0), (0.4, 16.0)] {
+            let mut chain = EarChain::new(EAR_PRESETS[2].1);
+            let mut x: Vec<Frame> = sine(50.0, level_in).iter().zip(sine(1000.0, 0.1)).map(|(a, b)| [a + b; 2]).collect();
+            x.chunks_mut(480).for_each(|b| chain.run(b));
+            let y: Vec<f32> = x[24_000..].iter().map(|f| f[0]).collect();
+            let note = at(&y, 1000.0);
+            let dirt = [900.0, 950.0, 1050.0, 1100.0].map(|f| at(&y, f)).into_iter().fold(-120.0, f32::max);
+            println!("BASS at {level_in}: bass {:.1} dB, its harmonics {:.1} and {:.1}, note {note:.1}, dirt {:.1} under the note", at(&y, 50.0), at(&y, 100.0) - at(&y, 50.0), at(&y, 150.0) - at(&y, 50.0), note - dirt);
+            assert!(note - dirt > wanted, "{level_in}: {}", note - dirt);
+        }
+    }
+    #[test]
+    #[ignore = "prints the measurements"]
+    fn measure_headset_bass() {
+        compare("loud song", &song(true));
+        compare("quiet song", &song(false));
+    }
+
     #[test]
     #[ignore = "needs a recording"]
     fn recording_through_every_preset() {
