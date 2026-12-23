@@ -1,7 +1,7 @@
-//! The memory shared by the app and the module that Windows loads inside the real microphone.
+//! The memory shared by the app and the module that Windows loads inside the real devices.
 //!
-//! The module writes the microphone here and puts back what the app answers. Windows, the module
-//! and the app all run at the pace of the microphone, so nothing drifts. This file belongs to both.
+//! The module writes what the device hears or plays here, and puts back what the app answers.
+//! Everyone runs at the pace of the device, so nothing drifts. This file belongs to both.
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
@@ -10,9 +10,9 @@ use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, ME
 use windows::core::{GUID, HSTRING};
 
 /// Changes with the layout: an app and a module that disagree ignore each other.
-pub const VERSION: u32 = 0x5645_4C01;
-/// Frames, a power of two: 170 ms at 48 kHz.
-const ROOM: usize = 8192;
+pub const VERSION: u32 = 0x5645_4C02;
+/// Frames, a power of two: 170 ms at 192 kHz.
+const ROOM: usize = 32768;
 
 /// Everything is atomic and any value is acceptable: a wrong one gives a wrong sound, never a crash.
 #[repr(C)]
@@ -20,26 +20,28 @@ pub struct Bridge {
     pub version: AtomicU32,
     /// Goes up with each block the app answers. Still means closed: the microphone passes untouched.
     pub app_beat: AtomicU32,
-    /// The microphone chosen in the app, as the four parts of its GUID.
+    /// The device chosen in the app, as the four parts of its GUID.
     target: [AtomicU32; 4],
-    /// Several modules may run on one microphone. A single one writes it here.
+    /// Several modules may run on one device. A single one writes it here.
     pub owner: AtomicU32,
     pub module_beat: AtomicU32,
     pub rate: AtomicU32,
-    pub spare: [AtomicU32; 7],
-    pub mic: Ring<1>,
-    pub answer: Ring<2>,
+    /// How far the modules got, for the journal of the installer: created, on a known device,
+    /// formats refused, set up, channels, turns, last device.
+    pub steps: [AtomicU32; 7],
+    pub heard: Ring,
+    pub answer: Ring,
 }
 
 #[repr(C)]
-pub struct Ring<const N: usize> {
+pub struct Ring {
     /// Frames written since the beginning, wrapping around.
     pos: AtomicU32,
-    data: [[AtomicU32; N]; ROOM],
+    data: [[AtomicU32; 2]; ROOM],
 }
 
-impl<const N: usize> Ring<N> {
-    pub fn write(&self, frames: impl Iterator<Item = [f32; N]>) {
+impl Ring {
+    pub fn write(&self, frames: impl Iterator<Item = [f32; 2]>) {
         let mut pos = self.pos.load(Relaxed);
         for frame in frames {
             let slot = &self.data[pos as usize % ROOM];
@@ -51,7 +53,7 @@ impl<const N: usize> Ring<N> {
     pub fn end(&self) -> u32 {
         self.pos.load(Acquire)
     }
-    pub fn at(&self, pos: u32) -> [f32; N] {
+    pub fn at(&self, pos: u32) -> [f32; 2] {
         std::array::from_fn(|i| {
             let x = f32::from_bits(self.data[pos as usize % ROOM][i].load(Relaxed));
             if x.is_finite() { x.clamp(-4.0, 4.0) } else { 0.0 }
@@ -74,7 +76,7 @@ impl Reader {
         *self = Self::default();
     }
     /// Gets ready to read `n` frames: returns where they start. Late answers push it further behind.
-    pub fn next<const N: usize>(&mut self, ring: &Ring<N>, n: u32) -> u32 {
+    pub fn next(&mut self, ring: &Ring, n: u32) -> u32 {
         let end = ring.end();
         let ready = end.wrapping_sub(self.pos) as i32;
         let most = (self.behind + 3 * n).min(ROOM as u32 / 2) as i32;
@@ -116,10 +118,14 @@ impl Bridge {
 
 /// The module, as Windows knows it.
 pub const CLSID: GUID = GUID::from_u128(0x7c1a5e0e_3b52_4f0b_9d0e_5a1c0f7be2d4);
-pub const SIZE: usize = size_of::<Bridge>();
+/// One bridge for the microphone, one for the headset.
+#[allow(dead_code)] // the module only asks about the headset
+pub const MIC: usize = 0;
+pub const HEADSET: usize = 1;
+pub const SIZE: usize = size_of::<[Bridge; 2]>();
 pub const FILE: &str = "pont.bin";
 
-pub struct Shared(*const Bridge);
+pub struct Shared(*const [Bridge; 2]);
 // Only atomics behind it.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
@@ -137,13 +143,13 @@ impl Shared {
             let map = map?;
             let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
             let _ = CloseHandle(map);
-            (!view.Value.is_null()).then(|| Shared(view.Value as *const Bridge))
+            (!view.Value.is_null()).then(|| Shared(view.Value as *const [Bridge; 2]))
         }
     }
 }
 impl std::ops::Deref for Shared {
-    type Target = Bridge;
-    fn deref(&self) -> &Bridge {
+    type Target = [Bridge; 2];
+    fn deref(&self) -> &[Bridge; 2] {
         unsafe { &*self.0 }
     }
 }

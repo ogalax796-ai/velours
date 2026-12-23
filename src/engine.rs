@@ -3,7 +3,8 @@
 //! microphone -> voice effects --+--> virtual microphone (Discord, OBS)
 //! PC sound (optional) ----------+
 //! voice, when "M'entendre" is on ---> headset
-use crate::direct::Link;
+use crate::bridge::MIC;
+use crate::direct::{self, Link};
 use crate::dsp::{Chain, Drift, Ear, Frame, Limiter, Voice};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -88,7 +89,7 @@ pub struct Shared {
     pub ear_error: Mutex<Option<String>>,
     pub nvidia_error: Mutex<Option<String>>,
     /// What is being installed, if anything.
-    pub making: Mutex<crate::create::State>,
+    pub making: Mutex<direct::State>,
     /// The microphone made by NVIDIA Broadcast, while it replaces the real one.
     pub nvidia_mic: Mutex<Option<String>>,
     /// Highest level since the window last looked, as f32 bits (they sort like the floats).
@@ -97,8 +98,8 @@ pub struct Shared {
     pub auto_tone: [AtomicU32; 4],
     pub headset_touched: AtomicBool,
     pub rescan: AtomicBool,
-    /// The effects reach the real microphone.
-    pub linked: AtomicBool,
+    /// The effects reach the real microphone, the real headset.
+    pub linked: [AtomicBool; 2],
     /// The installer needs the shared memory for itself.
     pub no_link: AtomicBool,
     pub quit: AtomicBool,
@@ -118,7 +119,7 @@ impl Shared {
             auto_tone: Default::default(),
             headset_touched: AtomicBool::new(false),
             rescan: AtomicBool::new(false),
-            linked: AtomicBool::new(false),
+            linked: Default::default(),
             no_link: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         }
@@ -208,7 +209,7 @@ fn scan(shared: &Shared, all: &DeviceEnumerator) -> Res<()> {
     let default = |d| all.get_default_device(d).and_then(|d| d.get_id()).unwrap_or_default();
     let look = || Ok::<_, Box<dyn std::error::Error>>(Devices { inputs: list(all, Direction::Capture)?, outputs: list(all, Direction::Render)?, stray_default: None });
     let mut found = look()?;
-    let todo = ears::to_rename(&found, &ears::cable(&found.outputs));
+    let todo = ears::to_rename(&found);
     // Refused, they still work under their old name.
     if !cfg!(test) && !todo.is_empty() && ears::rename(todo).is_ok() {
         found = look()?;
@@ -226,7 +227,6 @@ fn scan(shared: &Shared, all: &DeviceEnumerator) -> Res<()> {
     drop(nvidia);
     let stray_default = outputs
         .iter()
-        .filter(|_| !s.ear.on)
         .find(|(id, _)| *id == default_out && Some(id) != s.headset.as_ref()).map(|(_, n)| n.clone());
     *shared.devices.lock().unwrap() = Devices { inputs, outputs, stray_default };
     Ok(())
@@ -290,10 +290,6 @@ impl Sink {
         client.start_stream()?;
         Ok(Sink { client, render, drift: Drift::default(), started: false, waiting: 0.0, target: 720.0, bytes: vec![] })
     }
-    /// Nothing will play for a while: running dry is expected, not a fault.
-    pub fn rest(&mut self) {
-        self.started = false;
-    }
     pub fn write(&mut self, block: &[Frame]) -> Res<()> {
         let waiting = self.client.get_current_padding()? as f32;
         self.bytes.clear();
@@ -319,6 +315,46 @@ impl Sink {
 }
 
 impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.client.stop_stream();
+    }
+}
+
+/// Beats at the pace of a device, and keeps it awake with silence.
+pub struct Clock {
+    client: AudioClient,
+    render: AudioRenderClient,
+    ready: Handle,
+    silence: Vec<u8>,
+}
+
+impl Clock {
+    pub fn open(device: &Device) -> Res<Self> {
+        let mut client = device.get_iaudioclient()?;
+        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
+        client.initialize_client(&format(2), Direction::Render, mode, None)?;
+        let ready = client.set_get_eventhandle()?;
+        let render = client.get_audiorenderclient()?;
+        client.start_stream()?;
+        Ok(Clock { client, render, ready, silence: vec![] })
+    }
+    /// Waits for the next turn. False when it does not come.
+    pub fn beat(&mut self, ms: u32) -> Res<bool> {
+        let came = self.ready.wait_for_event(ms).is_ok();
+        self.silence.resize(self.client.get_available_space_in_frames()? as usize * 8, 0);
+        self.render.write_to_device(&self.silence, None)?;
+        Ok(came)
+    }
+    #[cfg(test)]
+    pub fn play(&mut self, mut sound: impl FnMut() -> Frame) {
+        let _ = self.ready.wait_for_event(100);
+        let n = self.client.get_available_space_in_frames().unwrap();
+        let bytes: Vec<u8> = (0..n).flat_map(|_| sound()).flat_map(f32::to_le_bytes).collect();
+        self.render.write_to_device(&bytes, None).unwrap();
+    }
+}
+
+impl Drop for Clock {
     fn drop(&mut self) {
         let _ = self.client.stop_stream();
     }
@@ -411,10 +447,10 @@ fn session(shared: &Shared) -> Res<()> {
     let cable = cable.as_ref().map(|id| all.get_device(id)).transpose()?;
     let mut cable = cable.as_ref().map(|d| on(d, Sink::open(d))).transpose()?;
     // NVIDIA's microphone listens to the real one: the effects cannot be in both.
-    let direct = || !shared.no_link.load(Relaxed) && shared.nvidia_mic.lock().unwrap().is_none() && opened.0.as_ref().is_some_and(|id| crate::direct::ready(id));
+    let direct = || !shared.no_link.load(Relaxed) && shared.nvidia_mic.lock().unwrap().is_none() && opened.0.as_ref().is_some_and(|id| direct::ready(id));
     let wanted = direct();
-    shared.linked.store(false, Relaxed);
-    let mut link = opened.0.as_ref().filter(|_| wanted).and_then(|id| Link::open(id));
+    shared.linked[MIC].store(false, Relaxed);
+    let mut link = opened.0.as_ref().filter(|_| wanted).and_then(|id| Link::open(id, MIC));
     // Once: if the user then picks another microphone in Windows, it is theirs to choose.
     static OFFERED: AtomicBool = AtomicBool::new(false);
     if !cfg!(test) && cable.is_some() && link.is_none() && !OFFERED.swap(true, Relaxed) {
@@ -466,8 +502,12 @@ fn session(shared: &Shared) -> Res<()> {
         voice.clear();
         mic.read(|x| voice.push(x))?;
         if let Some(link) = &mut link {
-            link.listen(&mut voice);
-            shared.linked.store(link.live(), Relaxed);
+            // What Windows gives the app already carries the effects.
+            if link.listen(&mut mix) {
+                voice.clear();
+                voice.extend(mix.iter().map(|[l, r]| (l + r) * 0.5));
+            }
+            shared.linked[MIC].store(link.live(), Relaxed);
             // A Windows update may have thrown the module out.
             if tick % 300 == 0 {
                 *shared.error.lock().unwrap() = (!link.live()).then(|| "Tes effets n'arrivent plus dans ton micro. Répare-les dans les Réglages.".into());

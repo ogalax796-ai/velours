@@ -1,21 +1,33 @@
-//! The effects inside the real microphone: every program that listens to it hears the result.
+//! The effects inside the real microphone and the real headset: every program gets the result.
 //!
 //! Windows lets a module sit in a sound device (see `module/`). Installing it asks for an
 //! administrator once; the app does the rest through the shared memory of `bridge.rs`.
-use crate::bridge::{self, CLSID, Shared, guid_of};
-use crate::create::{State, run, system};
+use crate::bridge::{self, CLSID, HEADSET, MIC, Shared, guid_of};
 use crate::dsp::{Drift, Frame};
-use crate::engine::{self, Res, Source, list};
+use crate::engine::{self, Clock, Res, Source, list};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use wasapi::{DeviceEnumerator, Direction};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SUCCESS};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::core::{HSTRING, PCWSTR};
+
+/// What is being installed, if anything.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub enum State {
+    #[default]
+    Nothing,
+    Busy(String),
+    Failed(String),
+}
 
 const MODULE: &[u8] = include_bytes!("../assets/module.dll");
 
@@ -28,17 +40,18 @@ fn dll() -> PathBuf {
 
 // --- The registry ---------------------------------------------------------------------------
 
-const DEVICES: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture";
-/// What was there before, one key per microphone.
+const DEVICES: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio";
+/// What was there before, one key per device.
 const BEFORE: &str = "SOFTWARE\\Velours\\Micros";
 const PROCESSING_OBJECTS: &str = "SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects";
 const CLASSES: &str = "SOFTWARE\\Classes\\CLSID";
 const EFFECTS: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}";
 const MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b}";
-/// Where a module can sit: on the whole device, on a kind of use, or on each program.
-const SLOTS: [u32; 3] = [7, 6, 5];
-/// Ordinary use, then calls.
-const ORDINARY_AND_CALLS: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}\0{98951333-B9CD-48B1-A0A3-FF40682D73F7}\0";
+/// Where a module can sit: on the whole device, on a kind of use, or on each program. In a headset
+/// the last one would hear each program apart.
+const SLOTS: [&[u32]; 2] = [&[7, 6, 5], &[7, 6]];
+/// Ordinary use, then calls. Calls go to a headset as ordinary sound, as they did before.
+const USES: [&str; 2] = ["{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}\0{98951333-B9CD-48B1-A0A3-FF40682D73F7}\0", "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}\0"];
 
 fn read(key: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
@@ -92,30 +105,75 @@ fn children(key: &str) -> Vec<String> {
     found
 }
 
-fn effects_of(mic: &str) -> String {
-    format!("{DEVICES}\\{mic}\\FxProperties")
+/// Which kind of device this is, and the place of its effects.
+fn place(guid: &str) -> (usize, String) {
+    let headset = format!("{DEVICES}\\Render\\{guid}");
+    if children(&headset).is_empty() { (MIC, format!("{DEVICES}\\Capture\\{guid}\\FxProperties")) } else { (HEADSET, format!("{headset}\\FxProperties")) }
 }
 fn clsid() -> String {
     format!("{{{CLSID:?}}}")
 }
 /// `{4eb1…}` out of `{0.0.1.00000000}.{4eb1…}`, and nothing else: it ends up in a command line.
-fn mic_of(id: &str) -> Option<&str> {
+fn short(id: &str) -> Option<&str> {
     guid_of(id)?;
-    let mic = id.rsplit('.').next()?;
-    (mic.len() == 38 && mic.starts_with('{') && mic.ends_with('}')).then_some(mic)
+    let guid = id.rsplit('.').next()?;
+    (guid.len() == 38 && guid.starts_with('{') && guid.ends_with('}')).then_some(guid)
 }
 
-/// Whether the module sits in this microphone.
+/// Whether the module sits in this device.
 pub fn ready(id: &str) -> bool {
     let ours = wide(&clsid());
-    dll().exists()
-        && mic_of(id).is_some_and(|mic| SLOTS.iter().any(|slot| read(&effects_of(mic), &format!("{EFFECTS},{slot}")).is_some_and(|(_, v)| v.eq_ignore_ascii_case(&ours))))
+    let there = |guid| {
+        let (side, key) = place(guid);
+        SLOTS[side].iter().any(|slot| read(&key, &format!("{EFFECTS},{slot}")).is_some_and(|(_, v)| v.eq_ignore_ascii_case(&ours)))
+    };
+    dll().exists() && short(id).is_some_and(there)
 }
 
 // --- Installing, as an administrator --------------------------------------------------------
 
-/// Puts the effects in this microphone, or takes them out of every one, without blocking.
-pub fn start(shared: Arc<engine::Shared>, id: Option<String>) {
+pub fn system(program: &str) -> Command {
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let mut c = Command::new(Path::new(&root).join("System32").join(program));
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+/// Runs a program to its end. With the verb `runas`, Windows asks the user first.
+pub fn run(program: &Path, options: &str, verb: &str) -> Res<u32> {
+    let (program, options, verb) = (HSTRING::from(program), HSTRING::from(options), HSTRING::from(verb));
+    // On its own thread: Windows wants this one to be set up differently for COM.
+    let ended = std::thread::spawn(move || unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // The window has its own place for errors.
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(program.as_ptr()),
+            lpParameters: PCWSTR(options.as_ptr()),
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info)?;
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 0;
+        let read = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        read.map(|()| code)
+    })
+    .join()
+    .map_err(|_| "L'installation s'est arrêtée. Réessaie.")?;
+    ended.map_err(|e| {
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            "Windows a besoin de ton accord pour l'installation. Réessaie et choisis « Oui ».".into()
+        } else {
+            e.into()
+        }
+    })
+}
+
+/// Puts the effects in this device, or takes them out, without blocking.
+pub fn start(shared: Arc<engine::Shared>, id: String, put: bool) {
     let mut state = shared.making.lock().unwrap();
     if matches!(*state, State::Busy(_)) {
         return;
@@ -127,10 +185,15 @@ pub fn start(shared: Arc<engine::Shared>, id: Option<String>) {
         shared.no_link.store(true, Relaxed);
         shared.rescan.store(true, Relaxed);
         std::thread::sleep(Duration::from_millis(500));
-        let result = change(id.as_deref());
-        if result.is_ok() && id.is_some() {
-            // It listens to the real microphone: it would hear its own answer.
-            shared.settings.lock().unwrap().nvidia = false;
+        let result = change(&id, put);
+        if result.is_ok() {
+            let mut s = shared.settings.lock().unwrap();
+            if s.headset.as_ref() == Some(&id) {
+                s.ear.on = put;
+            } else if put {
+                // It listens to the real microphone: it would hear its own answer.
+                s.nvidia = false;
+            }
         }
         *shared.making.lock().unwrap() = result.map_or_else(|e| State::Failed(e.to_string()), |()| State::Nothing);
         shared.no_link.store(false, Relaxed);
@@ -138,31 +201,31 @@ pub fn start(shared: Arc<engine::Shared>, id: Option<String>) {
     });
 }
 
-/// Asks Windows for an administrator, then installs. `None` takes everything away.
-fn change(id: Option<&str>) -> Res<()> {
-    let options = match id {
-        Some(id) => format!("--module {}", mic_of(id).ok_or("Ce micro n'a pas de nom que je comprends.")?),
-        None => "--sans-module".into(),
-    };
-    match run(&std::env::current_exe()?, &options, "runas")? {
+/// Asks Windows for an administrator, then installs or removes.
+fn change(id: &str, put: bool) -> Res<()> {
+    let guid = short(id).ok_or("Cet appareil n'a pas de nom que je comprends.")?;
+    match run(&std::env::current_exe()?, &format!("--{}module {guid}", if put { "" } else { "sans-" }), "runas")? {
         0 => Ok(()),
+        2 if place(guid).0 == HEADSET => Err("Ce casque n'accepte pas le module. S'il est réglé en 5.1 ou 7.1, mets-le en stéréo. J'ai tout remis comme avant.".into()),
         2 => Err("Windows n'a pas voulu charger le module dans ce micro. J'ai tout remis comme avant.".into()),
-        _ => Err("L'installation dans le micro a échoué. J'ai tout remis comme avant.".into()),
+        _ => Err("L'installation a échoué. J'ai tout remis comme avant.".into()),
     }
 }
 
-/// The other side of `change`. Returns the exit code.
-pub fn installer(id: Option<&str>) -> i32 {
+/// The other side of `change`. Without a device, takes everything away. Returns the exit code.
+pub fn installer(id: Option<&str>, put: bool) -> i32 {
     let _ = wasapi::initialize_mta().ok();
     let mut journal = String::new();
-    let result = match id.map(mic_of) {
-        Some(None) => Err("not a microphone".into()),
-        Some(Some(mic)) => install(mic, &mut journal),
-        None => {
-            remove(&mut journal);
-            return 0;
+    let guid = id.and_then(short);
+    if !put || guid.is_none() {
+        if id.is_some() && guid.is_none() {
+            return 1;
         }
-    };
+        take_out(guid);
+        return 0;
+    }
+    let guid = guid.unwrap_or_default();
+    let result = install(guid, &mut journal);
     let _ = writeln!(journal, "{:?}", result.as_ref().map_err(|e| e.to_string()));
     let code = match result {
         Ok(true) => 0,
@@ -170,42 +233,36 @@ pub fn installer(id: Option<&str>) -> i32 {
         Err(_) => 1,
     };
     if code != 0 {
-        // Another microphone may be working well: leave that one alone.
-        let mic = id.and_then(mic_of).unwrap_or_default();
-        if children(BEFORE).iter().any(|other| other != mic) {
-            put_back(mic);
-            erase_all(&format!("{BEFORE}\\{mic}"));
-            restart_sound();
-        } else {
-            remove(&mut journal);
-        }
+        take_out(Some(guid));
         let _ = std::fs::create_dir_all(home());
     }
     let _ = std::fs::write(home().join("journal.txt"), journal);
     code
 }
 
-/// Keeps the first place that really carries the voice. Where Windows refuses a module that
+/// Keeps the first place that really carries the sound. Where Windows refuses a module that
 /// Microsoft did not sign, it stays refused: its protection is not ours to switch off.
-fn install(mic: &str, journal: &mut String) -> Res<bool> {
-    let (key, before) = (effects_of(mic), format!("{BEFORE}\\{mic}"));
+fn install(guid: &str, journal: &mut String) -> Res<bool> {
+    let (side, key) = place(guid);
+    let before = format!("{BEFORE}\\{guid}");
     std::fs::create_dir_all(home())?;
     place_module()?;
     register()?;
-    for slot in SLOTS {
-        put_back(mic);
+    for slot in SLOTS[side] {
+        put_back(guid);
         for (name, kind, data) in [
             (format!("{EFFECTS},{slot}"), REG_SZ, wide(&clsid())),
-            (format!("{MODES},{slot}"), REG_MULTI_SZ, wide(ORDINARY_AND_CALLS)),
+            (format!("{MODES},{slot}"), REG_MULTI_SZ, wide(USES[side])),
         ] {
-            // An empty note means that there was nothing.
-            let (old_kind, old) = read(&key, &name).unwrap_or((REG_NONE, vec![]));
+            // An empty note means that there was nothing, or only us.
+            let (old_kind, old) = read(&key, &name).filter(|(_, old)| *old != wide(&clsid())).unwrap_or((REG_NONE, vec![]));
             write(&before, &name, old_kind, &old)?;
             write(&key, &name, kind, &data)?;
         }
         restart_sound();
-        let works = carries_the_voice(mic);
-        let _ = writeln!(journal, "slot {slot}: {works:?}");
+        let works = carries_the_sound(side, guid);
+        let steps = Shared::open(&home().join(bridge::FILE)).map(|b| b[side].steps.each_ref().map(|n| n.swap(0, Relaxed)));
+        let _ = writeln!(journal, "side {side}, slot {slot}: {works:?}, steps {steps:x?}");
         if works.unwrap_or(false) {
             return Ok(true);
         }
@@ -234,7 +291,7 @@ fn place_module() -> Res<()> {
     if !ok {
         return Err("icacls".into());
     }
-    Shared::open(&file).ok_or("the shared memory does not open")?.version.store(bridge::VERSION, Relaxed);
+    Shared::open(&file).ok_or("the shared memory does not open")?[0].version.store(bridge::VERSION, Relaxed);
     Ok(())
 }
 
@@ -256,9 +313,13 @@ fn register() -> Res<()> {
     Ok(())
 }
 
-fn put_back(mic: &str) {
-    let (key, before) = (effects_of(mic), format!("{BEFORE}\\{mic}"));
-    for name in SLOTS.iter().flat_map(|slot| [format!("{EFFECTS},{slot}"), format!("{MODES},{slot}")]) {
+fn names() -> impl Iterator<Item = String> {
+    SLOTS[MIC].iter().flat_map(|slot| [format!("{EFFECTS},{slot}"), format!("{MODES},{slot}")])
+}
+
+fn put_back(guid: &str) {
+    let (key, before) = (place(guid).1, format!("{BEFORE}\\{guid}"));
+    for name in names() {
         match read(&before, &name) {
             Some((REG_NONE, _)) => erase(&key, &name),
             Some((kind, data)) => drop(write(&key, &name, kind, &data)),
@@ -268,10 +329,16 @@ fn put_back(mic: &str) {
     }
 }
 
-fn remove(journal: &mut String) {
-    for mic in children(BEFORE) {
-        let _ = writeln!(journal, "taken out of {mic}");
-        put_back(&mic);
+/// Out of this device, or out of all of them. With the last one, everything goes.
+fn take_out(guid: Option<&str>) {
+    let all = children(BEFORE);
+    for each in all.iter().filter(|each| guid.is_none_or(|g| g.eq_ignore_ascii_case(each))) {
+        put_back(each);
+        erase_all(&format!("{BEFORE}\\{each}"));
+    }
+    if !children(BEFORE).is_empty() {
+        restart_sound();
+        return;
     }
     erase_all("SOFTWARE\\Velours");
     erase_all(&format!("{CLASSES}\\{}", clsid()));
@@ -294,23 +361,31 @@ fn restart_sound() {
     let _ = system("WindowsPowerShell\\v1.0\\powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", AGAIN]).env_remove("PSModulePath").status();
 }
 
-/// Listens to the microphone for a moment, and looks at whether the module passes it on.
-fn carries_the_voice(mic: &str) -> Res<bool> {
-    let link = Shared::open(&home().join(bridge::FILE)).ok_or("no shared memory")?;
-    link.aim(guid_of(mic).ok_or("no guid")?);
-    let before = link.mic.end();
-    let mut last = Err("the microphone did not come back".into());
+/// Uses the device for a moment, and looks at whether the module passes its sound on.
+fn carries_the_sound(side: usize, guid: &str) -> Res<bool> {
+    let both = Shared::open(&home().join(bridge::FILE)).ok_or("no shared memory")?;
+    let link = &both[side];
+    link.aim(guid_of(guid).ok_or("no guid")?);
+    let before = link.heard.end();
+    let mut last = Err("the device did not come back".into());
     // The service takes a moment to find its devices again.
     for _ in 0..12 {
         std::thread::sleep(Duration::from_millis(400));
-        let listen = || -> Res<bool> {
+        let try_it = || -> Res<bool> {
             let all = DeviceEnumerator::new()?;
-            let id = list(&all, Direction::Capture)?.into_iter().map(|(id, _)| id).find(|id| id.ends_with(mic)).ok_or("the microphone is not there")?;
-            let source = Source::open(all.get_device(&id)?.get_iaudioclient()?, 1)?;
-            (0..60).for_each(|_| drop(source.ready.wait_for_event(20)));
-            Ok(link.mic.end() != before)
+            let way = [Direction::Capture, Direction::Render][side];
+            let id = list(&all, way)?.into_iter().map(|(id, _)| id).find(|id| id.ends_with(guid)).ok_or("the device is not there")?;
+            let device = all.get_device(&id)?;
+            if side == HEADSET {
+                let mut clock = Clock::open(&device)?;
+                (0..200).filter(|_| link.heard.end() == before).try_for_each(|_| clock.beat(20).map(drop))?;
+            } else {
+                let source = Source::open(device.get_iaudioclient()?, 1)?;
+                (0..200).filter(|_| link.heard.end() == before).for_each(|_| drop(source.ready.wait_for_event(20)));
+            }
+            Ok(link.heard.end() != before)
         };
-        last = listen();
+        last = try_it();
         if last.is_ok() {
             break;
         }
@@ -320,11 +395,12 @@ fn carries_the_voice(mic: &str) -> Res<bool> {
 
 // --- While the app runs ---------------------------------------------------------------------
 
-/// The app's end of the shared memory.
+/// The app's end of the shared memory, for one device.
 pub struct Link {
     shared: Shared,
+    side: usize,
     seen: u32,
-    /// Blocks without news from the module.
+    /// Turns without news from the module.
     silent: u32,
     live: bool,
     there: Drift,
@@ -332,42 +408,40 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn open(id: &str) -> Option<Self> {
+    pub fn open(id: &str, side: usize) -> Option<Self> {
         if !ready(id) {
             return None;
         }
-        Self::over(Shared::open(&home().join(bridge::FILE))?, guid_of(id)?)
+        Self::over(Shared::open(&home().join(bridge::FILE))?, side, guid_of(id)?)
     }
-    fn over(shared: Shared, guid: [u32; 4]) -> Option<Self> {
-        if shared.version.load(Relaxed) != bridge::VERSION {
+    fn over(shared: Shared, side: usize, guid: [u32; 4]) -> Option<Self> {
+        if shared[0].version.load(Relaxed) != bridge::VERSION {
             return None;
         }
-        shared.aim(guid);
-        Some(Link { seen: shared.mic.end(), shared, silent: 0, live: false, there: Drift::default(), back: Drift::default() })
+        shared[side].aim(guid);
+        Some(Link { seen: shared[side].heard.end(), shared, side, silent: 0, live: false, there: Drift::default(), back: Drift::default() })
     }
-    /// Frames of the microphone for one of ours.
+    /// Frames of the device for one of ours.
     fn step(&self) -> f64 {
-        self.shared.rate.load(Relaxed).clamp(8_000, 384_000) as f64 / 48_000.0
+        self.shared[self.side].rate.load(Relaxed).clamp(8_000, 384_000) as f64 / 48_000.0
     }
-    /// The voice before the effects. What Windows gives the app already carries them, so it is
-    /// only right as long as the module says nothing.
-    pub fn listen(&mut self, voice: &mut Vec<f32>) {
-        let end = self.shared.mic.end();
+    /// The sound before the effects. False when the module says nothing: what Windows gives the
+    /// app is then the only sound there is, and it only carries no effects in that case.
+    pub fn listen(&mut self, sound: &mut Vec<Frame>) -> bool {
+        sound.clear();
+        let step = self.step();
+        let ring = &self.shared[self.side].heard;
+        let end = ring.end();
         let fresh = end.wrapping_sub(self.seen);
         self.silent = if fresh == 0 { self.silent.saturating_add(1) } else { 0 };
         self.live = (self.live || fresh > 0) && self.silent < 10;
-        if !self.live {
-            return;
-        }
-        // After a pause, the past does not matter any more.
-        let from = if fresh > 4096 { end.wrapping_sub(480) } else { self.seen };
+        // After a pause, the past does not matter any more: 100 ms at most, else start from 10.
+        let from = if fresh as f64 > step * 4800.0 { end.wrapping_sub((step * 480.0) as u32) } else { self.seen };
         self.seen = end;
-        voice.clear();
-        let step = self.step();
         for i in 0..end.wrapping_sub(from) {
-            let [x] = self.shared.mic.at(from.wrapping_add(i));
-            self.there.run(&[[x, x]], step, |[x, _]| voice.push(x));
+            self.there.run(&[ring.at(from.wrapping_add(i))], step, |f| sound.push(f));
         }
+        self.live
     }
     pub fn answer(&mut self, mix: &[Frame]) {
         if !self.live {
@@ -375,8 +449,9 @@ impl Link {
         }
         let mut out = Vec::with_capacity(mix.len() * 2);
         self.back.run(mix, 1.0 / self.step(), |f| out.push(f));
-        self.shared.answer.write(out.into_iter());
-        self.shared.app_beat.fetch_add(1, Relaxed);
+        let link = &self.shared[self.side];
+        link.answer.write(out.into_iter());
+        link.app_beat.fetch_add(1, Relaxed);
     }
     pub fn live(&self) -> bool {
         self.live
@@ -388,12 +463,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waits_for_the_program_and_reads_its_answer() {
+        let cmd = Path::new("C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(run(cmd, "/c exit 7", "open").unwrap(), 7);
+        assert!(run(Path::new("C:\\nulle-part.exe"), "", "open").is_err());
+    }
+
+    #[test]
     fn only_a_real_device_reaches_the_command_line() {
         let mic = "{4eb13af7-598e-4a28-abec-e69f9f931ab3}";
-        assert_eq!(mic_of(&format!("{{0.0.1.00000000}}.{mic}")), Some(mic));
-        assert_eq!(mic_of(mic), Some(mic));
+        assert_eq!(short(&format!("{{0.0.1.00000000}}.{mic}")), Some(mic));
+        assert_eq!(short(mic), Some(mic));
         for bad in ["", "x", "{4eb13af7}", "{4eb13af7-598e-4a28-abec-e69f9f931ab3} --autre", "4eb13af7598e4a28abece69f9f931ab3"] {
-            assert_eq!(mic_of(bad), None, "{bad}");
+            assert_eq!(short(bad), None, "{bad}");
         }
         assert_eq!(clsid().len(), 38);
     }
@@ -402,37 +484,38 @@ mod tests {
     #[test]
     fn the_voice_goes_there_and_back() {
         let file = std::env::temp_dir().join(format!("velours-{}.bin", std::process::id()));
-        for rate in [48_000u32, 44_100] {
+        for (side, rate) in [(MIC, 48_000u32), (HEADSET, 48_000), (HEADSET, 44_100), (HEADSET, 192_000)] {
             std::fs::write(&file, vec![0; bridge::SIZE]).unwrap();
             let module = Shared::open(&file).unwrap();
-            module.version.store(bridge::VERSION, Relaxed);
+            module[0].version.store(bridge::VERSION, Relaxed);
+            let mut link = Link::over(Shared::open(&file).unwrap(), side, [1, 2, 3, 4]).unwrap();
+            let module = &module[side];
             module.rate.store(rate, Relaxed);
-            let mut link = Link::over(Shared::open(&file).unwrap(), [1, 2, 3, 4]).unwrap();
             assert!(module.aims_at([1, 2, 3, 4]));
-            let mut own = vec![0.5; 480];
-            link.listen(&mut own);
-            assert_eq!(own, vec![0.5; 480], "the module is silent: keep what Windows gives");
+            let mut own = vec![];
+            assert!(!link.listen(&mut own), "the module is silent: keep what Windows gives");
             link.answer(&[[0.0; 2]; 480]);
             assert_eq!(module.app_beat.load(Relaxed), 0, "and do not answer");
 
             let (n, w) = (rate / 100, 440.0 * std::f32::consts::TAU / rate as f32);
             let mut frames = 0;
             for block in 0..100 {
-                module.mic.write((0..n).map(|i| [((block * n + i) as f32 * w).sin()]));
+                module.heard.write((0..n).map(|i| [((block * n + i) as f32 * w).sin(), 0.0]));
                 link.listen(&mut own);
                 frames += own.len();
-                link.answer(&own.iter().map(|x| [-x, -x]).collect::<Vec<_>>());
+                link.answer(&own);
             }
             assert!(link.live() && (47_990..=48_010).contains(&frames), "{frames} frames in a second");
             let end = module.answer.end();
             assert!(end.abs_diff(rate) < 10, "{end} frames came back at {rate} Hz");
+            assert!((0..4096).all(|i| module.answer.at(end - 4096 + i)[1] == 0.0), "each side keeps its own sound");
             let back: Vec<f32> = (0..4096).map(|i| module.answer.at(end - 4096 + i)[0]).collect();
             let (mut s, mut c) = (0.0, 0.0);
             back.iter().enumerate().for_each(|(i, x)| (s, c) = (s + x * (i as f32 * w).sin(), c + x * (i as f32 * w).cos()));
             let level = (s * s + c * c).sqrt() / 2048.0;
             assert!((level - 1.0).abs() < 0.02, "level {level} at {rate} Hz");
-            (0..10).for_each(|_| link.listen(&mut own));
-            assert!(!link.live());
+            (0..9).for_each(|_| assert!(link.listen(&mut own)));
+            assert!(!link.listen(&mut own), "a module that stops is noticed");
         }
         let _ = std::fs::remove_file(file);
     }
@@ -448,7 +531,8 @@ mod tests {
             let all = DeviceEnumerator::new().unwrap();
             Source::open(all.get_device(&id).unwrap().get_iaudioclient().unwrap(), 1).unwrap()
         };
-        let (mut ours, mut other, mut link) = (open(), open(), Link::open(&id).unwrap());
+        let (mut ours, mut other, mut link) = (open(), open(), Link::open(&id, MIC).unwrap());
+        let mut frames = vec![];
         let (mut voice, mut heard, mut sent, mut late) = (vec![], vec![], 0u32, 0);
         let mut slowest = Duration::ZERO;
         for turn in 0..300 {
@@ -457,10 +541,10 @@ mod tests {
             slowest = slowest.max(start.elapsed());
             voice.clear();
             ours.read(|x| voice.push(x)).unwrap();
-            link.listen(&mut voice);
+            link.listen(&mut frames);
             if (100..200).contains(&turn) {
-                let tone: Vec<Frame> = (0..voice.len()).map(|i| [((sent + i as u32) as f32 * 0.0575).sin() * 0.003; 2]).collect();
-                sent += voice.len() as u32;
+                let tone: Vec<Frame> = (0..frames.len()).map(|i| [((sent + i as u32) as f32 * 0.0575).sin() * 0.003; 2]).collect();
+                sent += frames.len() as u32;
                 link.answer(&tone);
             }
             other.read(|x| heard.push((turn, x))).unwrap();

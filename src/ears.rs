@@ -1,18 +1,15 @@
-//! The sound of the PC, tuned before it reaches the headset.
-//!
-//! Windows plays into a virtual output nobody hears; this thread listens to it, applies the
-//! effects and plays the result in the headset. While that lasts the virtual output is the
-//! Windows default, so everything here makes sure the real one always comes back.
+//! The sound of the PC, tuned inside the headset, and the devices Windows uses by default.
+use crate::bridge::HEADSET;
+use crate::direct::{self, Link};
 use crate::dsp::{EarChain, Frame};
-use crate::engine::{Devices, Res, Shared, Sink, Source, is_virtual, list, on, real_time, settings_dir};
+use crate::engine::{Clock, Devices, Res, Shared, is_virtual, list, on, real_time, settings_dir};
 use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Once;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
-use wasapi::{Device, DeviceEnumerator, Direction, Role};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use wasapi::{DeviceEnumerator, Direction, Role};
 use windows::Win32::Media::Audio::{ERole, eCommunications, eConsole, eMultimedia};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
@@ -52,9 +49,10 @@ fn set_default(id: &str, role: ERole) -> Res<()> {
 }
 
 /// A virtual device of its own would need a driver signed by Microsoft. Windows can rename the
-/// ones of VB-CABLE and Voicemeeter instead, as its own sound settings do.
+/// ones of VB-CABLE instead, as its own sound settings do.
 pub const MIC_NAME: &str = "Velours Micro";
-pub const HEADSET_NAME: &str = "Velours Audio";
+/// The silent output of Voicemeeter that versions before 0.8 listened to.
+const OLD_OUTPUT: &str = "Velours Audio";
 
 /// The device that carries the voice, seen from either end, whatever its name has become.
 pub fn cable(list: &[(String, String)]) -> Option<String> {
@@ -62,13 +60,11 @@ pub fn cable(list: &[(String, String)]) -> Option<String> {
 }
 
 /// The virtual devices still under their original name, with the one to give them.
-pub fn to_rename(devices: &Devices, cable: &Option<String>) -> Vec<(String, &'static str)> {
+pub fn to_rename(devices: &Devices) -> Vec<(String, &'static str)> {
     let starting = |list: &[(String, String)], start: &str| list.iter().find(|(_, n)| n.starts_with(start)).map(|(id, _)| id.clone());
-    let borrowed = landing(&devices.outputs, cable).filter(|id| devices.outputs.iter().any(|(i, n)| i == id && !n.starts_with(HEADSET_NAME)));
     [
         (starting(&devices.inputs, "CABLE Output"), MIC_NAME),
         (starting(&devices.outputs, "CABLE Input"), MIC_NAME),
-        (borrowed, HEADSET_NAME),
     ]
     .into_iter()
     .filter_map(|(id, name)| Some((id?, name)))
@@ -105,7 +101,8 @@ fn current(all: &DeviceEnumerator, way: Direction, role: Role) -> String {
 pub fn defaults(all: &DeviceEnumerator, way: Direction) -> [String; 3] {
     ROLES.map(|(role, _)| current(all, way, role))
 }
-pub fn put_back(all: &DeviceEnumerator, way: Direction, before: &[String; 3]) {
+#[cfg(test)]
+fn put_back(all: &DeviceEnumerator, way: Direction, before: &[String; 3]) {
     for ((before, now), (_, role)) in before.iter().zip(defaults(all, way)).zip(ROLES) {
         if *before != now && !before.is_empty() {
             let _ = set_default(before, role);
@@ -182,145 +179,78 @@ fn guard() {
     });
 }
 
-/// A virtual output to borrow. Not the one that carries the voice: friends would hear the PC.
-pub fn landing(outputs: &[(String, String)], cable: &Option<String>) -> Option<String> {
-    outputs
-        .iter()
-        .find(|(id, name)| name.contains("VB-Audio") && !name.starts_with("CABLE In") && Some(id) != cable.as_ref())
-        .map(|(id, _)| id.clone())
-}
-
 pub fn run(shared: &Shared) {
     let _ = wasapi::initialize_mta().ok();
     let _priority = real_time();
     while !shared.quit.load(Relaxed) {
-        let ear = shared.settings.lock().unwrap().ear;
+        let (on, headset) = {
+            let s = shared.settings.lock().unwrap();
+            (s.ear.on, s.headset.clone())
+        };
         // Pictures of the window must not move the user's sound.
-        if ear.on && !cfg!(feature = "capture") && let Err(e) = session(shared) {
-            restore(None, Direction::Render);
-            *shared.ear_error.lock().unwrap() = Some(e.to_string());
-            std::thread::sleep(Duration::from_millis(1000));
+        if !cfg!(feature = "capture") {
+            // Without a headset, the other thread is still looking for it.
+            let result = headset.filter(|_| on && !shared.no_link.load(Relaxed)).map_or(Ok(()), |id| session(shared, &id));
+            shared.linked[HEADSET].store(false, Relaxed);
+            *shared.ear_error.lock().unwrap() = result.err().map(|e| e.to_string());
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-struct Volume(IAudioEndpointVolume);
-
-impl Volume {
-    fn of(device: &Device) -> Res<Self> {
-        Ok(Volume(unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None)? }))
-    }
-    fn get(&self) -> Res<(f32, bool)> {
-        unsafe { Ok((self.0.GetMasterVolumeLevelScalar()?, self.0.GetMute()?.as_bool())) }
-    }
-    fn set(&self, (level, mute): (f32, bool)) -> Res<()> {
-        unsafe {
-            self.0.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
-            self.0.SetMute(mute, std::ptr::null())?;
-        }
-        Ok(())
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
 /// Runs until it is switched off, a device changes or fails, or the app closes.
-fn session(shared: &Shared) -> Res<()> {
+fn session(shared: &Shared, headset: &str) -> Res<()> {
     let all = DeviceEnumerator::new()?;
-    let chosen = || {
-        let s = shared.settings.lock().unwrap();
-        (s.headset.clone(), s.cable.clone())
-    };
-    let opened = chosen();
-    let Some(headset) = opened.0.clone() else {
-        // The other thread is still looking for it.
-        return Ok(());
-    };
-    let outputs = list(&all, Direction::Render)?;
-    let Some(landing) = landing(&outputs, &opened.1) else {
-        shared.settings.lock().unwrap().ear.on = false;
-        return Err("« Velours Audio » n'existe pas encore : il le faut pour régler ton casque.".into());
-    };
-    if outputs.iter().any(|(id, name)| *id == headset && is_virtual(name)) {
-        shared.settings.lock().unwrap().ear.on = false;
+    if list(&all, Direction::Render)?.iter().any(|(id, name)| id == headset && is_virtual(name)) {
         return Err("Choisis ton vrai casque dans la liste « Casque » avant d'activer ses réglages.".into());
     }
-    let (headset, tap) = (all.get_device(&headset)?, all.get_device(&landing)?);
-    let mut out = on(&headset, Sink::open(&headset))?;
-    let mut pc = on(&tap, tap.get_iaudioclient().map_err(Into::into).and_then(|c| Source::open(c, 2)))?;
-
-    // The Windows volume keys now move the virtual output: keep both volumes equal.
-    let (real, virt) = (Volume::of(&headset)?, Volume::of(&tap)?);
-    let mut last = real.get()?;
-    virt.set(last)?;
-
-    // The live test listens beside the user's own sound instead of taking it over.
+    let mut link = Link::open(headset, HEADSET).ok_or("Tes réglages ne sont pas encore dans ton casque.")?;
+    let device = all.get_device(headset)?;
+    let mut clock = on(&device, Clock::open(&device))?;
     if !cfg!(test) {
-        redirect(&all, Direction::Render, &landing, defaults(&all, Direction::Render))?;
+        leave_old_output(&all, headset);
     }
-    *shared.ear_error.lock().unwrap() = None;
     let mut chain = EarChain::new(shared.settings.lock().unwrap().ear);
     let (mut block, mut tick): (Vec<Frame>, u32) = (vec![], 0);
-    let result = loop {
-        if shared.quit.load(Relaxed) {
-            break Ok(());
+    while !shared.quit.load(Relaxed) {
+        let (ear, same) = {
+            let s = shared.settings.lock().unwrap();
+            (s.ear, s.headset.as_deref() == Some(headset))
+        };
+        if !ear.on || !same || shared.no_link.load(Relaxed) || (tick % 300 == 299 && !direct::ready(headset)) {
+            return Ok(());
         }
-        let ear = shared.settings.lock().unwrap().ear;
-        if !ear.on || chosen() != opened {
-            break Ok(());
-        }
-        let mut step = || -> Res<()> {
-            let playing = pc.ready.wait_for_event(100).is_ok();
-            tick += 1;
-            if tick % 8 == 0 || !playing {
-                let (r, v) = (real.get()?, virt.get()?);
-                if v != last {
-                    real.set(v)?;
-                    last = v;
-                } else if r != last {
-                    virt.set(r)?;
-                    last = r;
-                }
-            }
-            if !playing {
-                out.rest();
-                return Ok(());
-            }
-            let mut left = None;
-            block.clear();
-            pc.read(|x| match left.take() {
-                None => left = Some(x),
-                Some(l) => block.push([l, x]),
-            })?;
+        on(&device, clock.beat(100))?;
+        tick = tick.wrapping_add(1);
+        if link.listen(&mut block) && !block.is_empty() {
             chain.set(ear);
             chain.run(&mut block);
-            if !block.is_empty() {
-                out.write(&block)?;
-            }
-            Ok(())
-        };
-        if let Err(e) = step() {
-            break on(&headset, Err(e));
+            link.answer(&block);
         }
-    };
-    restore(None, Direction::Render);
-    result
+        shared.linked[HEADSET].store(link.live(), Relaxed);
+        if tick % 100 == 0 {
+            // A Windows update may have thrown the module out.
+            *shared.ear_error.lock().unwrap() = (!link.live()).then(|| "Tes réglages n'arrivent plus dans ton casque. Répare-les dans les Réglages.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Nobody listens to it any more: a PC still set to it would stay silent.
+fn leave_old_output(all: &DeviceEnumerator, headset: &str) {
+    for (role, e) in ROLES {
+        let old = all.get_default_device_for_role(Direction::Render, role).and_then(|d| d.get_friendlyname());
+        if old.is_ok_and(|name| name.starts_with(OLD_OUTPUT)) {
+            let _ = set_default(headset, e);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dsp::{EAR_PRESETS, Ear};
-    use crate::engine::Settings;
-
-    #[test]
-    fn borrows_an_output_that_does_not_reach_the_microphone() {
-        let named = |names: &[&str]| names.iter().map(|n| (n.to_string(), n.to_string())).collect::<Vec<_>>();
-        let cable = Some("CABLE Input (VB-Audio Virtual Cable)".to_string());
-        let mut outputs = named(&["CABLE Input (VB-Audio Virtual Cable)", "CABLE In 16ch (VB-Audio Virtual Cable)", "Casque (Demo)"]);
-        assert_eq!(landing(&outputs, &cable), None);
-        outputs.extend(named(&["Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]));
-        assert!(landing(&outputs, &cable).unwrap().starts_with("Voicemeeter Input"));
-    }
+    use crate::engine::{Settings, Source};
 
     #[test]
     fn renames_only_the_devices_velours_uses_and_only_once() {
@@ -330,19 +260,16 @@ mod tests {
             outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", "Casque (Demo)"]),
             stray_default: None,
         };
-        let cable = Some("CABLE Input (VB-Audio Virtual Cable)".to_string());
-        let found: Vec<_> = to_rename(&before, &cable).into_iter().map(|(id, n)| (id.split(" (").next().unwrap().to_string(), n)).collect();
-        assert_eq!(found, [("CABLE Output".into(), MIC_NAME), ("CABLE Input".into(), MIC_NAME), ("Voicemeeter Input".into(), HEADSET_NAME)]);
+        let found: Vec<_> = to_rename(&before).into_iter().map(|(id, n)| (id.split(" (").next().unwrap().to_string(), n)).collect();
+        assert_eq!(found, [("CABLE Output".into(), MIC_NAME), ("CABLE Input".into(), MIC_NAME)]);
 
         let after = Devices {
             inputs: named(&["Velours Micro (VB-Audio Virtual Cable)"]),
             outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "Velours Micro (VB-Audio Virtual Cable)", "Velours Audio (VB-Audio Voicemeeter VAIO)"]),
             stray_default: None,
         };
-        let cable = Some("Velours Micro (VB-Audio Virtual Cable)".to_string());
-        assert_eq!(to_rename(&after, &cable), []);
-        assert!(landing(&after.outputs, &cable).unwrap().starts_with(HEADSET_NAME));
-        assert_eq!(to_rename(&Devices { inputs: vec![], outputs: named(&["Casque (Demo)"]), stray_default: None }, &None), []);
+        assert_eq!(to_rename(&after), []);
+        assert_eq!(to_rename(&Devices { inputs: vec![], outputs: named(&["Casque (Demo)"]), stray_default: None }), []);
     }
 
     /// Does what the button does, on the real devices.
@@ -352,9 +279,8 @@ mod tests {
         let _ = wasapi::initialize_mta().ok();
         let all = DeviceEnumerator::new().unwrap();
         let look = || Devices { inputs: list(&all, Direction::Capture).unwrap(), outputs: list(&all, Direction::Render).unwrap(), stray_default: None };
-        let cable = |d: &Devices| d.outputs.iter().find(|(_, n)| n.starts_with("CABLE Input") || n.starts_with(MIC_NAME)).map(|(id, _)| id.clone());
         let devices = look();
-        let todo = to_rename(&devices, &cable(&devices));
+        let todo = to_rename(&devices);
         println!("RENAME {todo:?}: {:?}", rename(todo.clone()).map_err(|e| e.to_string()));
         std::thread::sleep(std::time::Duration::from_secs(1));
         let devices = look();
@@ -372,7 +298,7 @@ mod tests {
         let all = DeviceEnumerator::new().unwrap();
         for (role, _) in ROLES {
             let d = all.get_device(&current(&all, Direction::Render, role)).unwrap();
-            println!("EAR {role}: {} at {:?}", d.get_friendlyname().unwrap(), Volume::of(&d).unwrap().get().unwrap());
+            println!("EAR {role}: {}", d.get_friendlyname().unwrap());
         }
         println!("EAR note left behind: {}", note_path(Direction::Render).exists());
     }
@@ -414,52 +340,80 @@ mod tests {
         assert_eq!(defaults(&all, Direction::Capture), before);
     }
 
-    /// A quiet tone on the left only, into the virtual output. Widening makes it appear on the right,
-    /// so whatever this process plays on the right has gone through the headset chain.
     #[test]
-    #[ignore = "needs a headset and Voicemeeter's virtual output"]
-    fn live_pc_sound_is_tuned_on_its_way_to_the_headset() {
+    #[ignore = "plays silence in the headset named by VELOURS_CASQUE"]
+    fn live_how_fast_the_headset_wakes() {
         let _ = wasapi::initialize_mta().ok();
-        let all = DeviceEnumerator::new().unwrap();
-        let headset = current(&all, Direction::Render, Role::Console);
+        let device = DeviceEnumerator::new().unwrap().get_device(&std::env::var("VELOURS_CASQUE").unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let mut clock = Clock::open(&device).unwrap();
+        println!("WAKE opened after {:?}", start.elapsed());
+        let (mut beats, mut slowest, mut last) = (0, Duration::ZERO, start.elapsed());
+        while start.elapsed() < Duration::from_secs(10) {
+            if clock.beat(100).unwrap() {
+                beats += 1;
+                let now = start.elapsed();
+                if beats <= 3 || beats % 200 == 0 {
+                    println!("WAKE beat {beats} at {now:?}");
+                }
+                if beats > 3 {
+                    slowest = slowest.max(now - last);
+                }
+                last = now;
+            }
+        }
+        println!("WAKE {beats} beats, longest wait {slowest:?}");
+    }
+
+    /// A quiet tone on the left only. Widening makes it appear on the right, so whatever the
+    /// headset itself is given on the right has gone through the chain.
+    #[test]
+    #[ignore = "needs the module installed in the headset named by VELOURS_CASQUE"]
+    fn live_pc_sound_is_tuned_inside_the_headset() {
+        let _ = wasapi::initialize_mta().ok();
+        let headset = std::env::var("VELOURS_CASQUE").unwrap();
+        let device = DeviceEnumerator::new().unwrap().get_device(&headset).unwrap();
         let wide = Ear { width: 1.0, ..EAR_PRESETS[0].1 };
-        let outputs = list(&all, Direction::Render).unwrap();
-        let landing = all.get_device(&landing(&outputs, &None).unwrap()).unwrap();
-        let shared = Shared::new(Settings { headset: Some(headset), ear: wide, ..Settings::default() });
+        let shared = Shared::new(Settings { headset: Some(headset), ear: Ear { on: false, ..wide }, ..Settings::default() });
         std::thread::scope(|scope| {
             scope.spawn(|| run(&shared));
-            std::thread::sleep(Duration::from_millis(800));
-            let mut tone = Sink::open(&landing).unwrap();
-            let mut ours = Source::open(wasapi::AudioClient::new_application_loopback_client(std::process::id(), true).unwrap(), 2).unwrap();
+            let (mut tone, meter) = (Clock::open(&device).unwrap(), device.get_audiometerinformation().unwrap());
+            // What leaves the engine for the device, heard by another stream.
+            let mut far_end = Source::open(device.get_iaudioclient().unwrap(), 2).unwrap();
             let mut phase = 0f32;
             let mut play = |what: &str| {
-                let (mut power, mut n, mut zeros, mut gaps, mut i) = (0f32, 0, 0, 0, 0u32);
-                for round in 0..300 {
-                    let _ = ours.ready.wait_for_event(20);
-                    let mut fresh = 0;
-                    ours.read(|x| {
-                        fresh += 1;
+                let (mut power, mut n, mut last, mut jumps, mut i, mut peak) = ([0f32; 2], 0, [0f32; 2], 0, 0usize, 0f32);
+                for round in 0..600 {
+                    tone.play(|| { phase = (phase + 0.0131) % std::f32::consts::TAU; [phase.sin() * 0.01, 0.0] });
+                    if round > 120 {
+                        peak = peak.max(meter.get_peak_value().unwrap());
+                    }
+                    far_end.read(|x| {
+                        let side = i % 2;
                         i += 1;
-                        if round > 80 && i % 2 == 0 {
-                            power += x * x;
+                        if round > 120 {
+                            power[side] += x * x;
                             n += 1;
-                            zeros = if x.abs() < 1e-7 { zeros + 1 } else { 0 };
-                            gaps += (zeros == 48) as i32;
+                            jumps += ((x - last[side]).abs() > 0.004) as u32;
                         }
+                        last[side] = x;
                     }).unwrap();
-                    let block: Vec<Frame> = (0..fresh / 2).map(|_| { phase = (phase + 0.0105) % std::f32::consts::TAU; [phase.sin() * 0.01, 0.0] }).collect();
-                    tone.write(if block.is_empty() { &[[0.0; 2]; 480] } else { &block }).unwrap();
                 }
-                let level = (power / n as f32).sqrt() * std::f32::consts::SQRT_2;
-                println!("EAR {what}: right side {level:.5}, gaps {gaps}, error {:?}", shared.ear_error.lock().unwrap());
-                (level, gaps)
+                let level = power.map(|p| (p / (n as f32 / 2.0)).sqrt() * std::f32::consts::SQRT_2);
+                println!("EAR {what}: left and right {level:.5?}, loudest {peak:.5}, jumps {jumps}, live {}, error {:?}", shared.linked[HEADSET].load(Relaxed), shared.ear_error.lock().unwrap());
+                (level, jumps)
             };
-            let flat = play("neutral");
+            let off = play("switched off");
+            shared.settings.lock().unwrap().ear = wide;
+            let on = play("widened");
             shared.settings.lock().unwrap().ear = Ear { bass: 1.0, ..wide };
             let bass = play("bass at full");
+            shared.settings.lock().unwrap().ear.on = false;
+            let after = play("switched off again");
             shared.quit.store(true, Relaxed);
-            assert!((0.0035..0.0065).contains(&flat.0) && bass.0 > flat.0 * 1.5);
-            assert!(flat.1 == 0 && bass.1 == 0, "the sound has holes");
+            assert!(off.0[1] < 0.0005 && after.0[1] < 0.0005, "off, nothing is touched");
+            assert!((0.0035..0.0065).contains(&on.0[1]) && bass.0[1] > on.0[1] * 1.3);
+            assert!([off.1, on.1, bass.1, after.1] == [0; 4], "the sound has holes");
         });
     }
 }
