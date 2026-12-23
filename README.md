@@ -13,8 +13,10 @@ Une petite table de mixage pour Windows : elle embellit ta voix et règle le son
 ## Installer
 
 1. Télécharge [Velours.exe](https://github.com/ogalax796-ai/velours/raw/main/Velours.exe). L'appli n'est pas signée : si Windows affiche un écran bleu, clique sur « Informations complémentaires », puis « Exécuter quand même ».
-2. Installe [VB-CABLE](https://vb-audio.com/Cable/), ouvre Velours et clique sur « Renommer en « Velours Micro » ». Choisis ensuite « Velours Micro » comme micro dans Discord, OBS ou ton jeu.
-3. Pour les réglages du casque, installe aussi [Voicemeeter](https://vb-audio.com/Voicemeeter/) et laisse-le fermé : Velours emprunte sa sortie son.
+2. Ouvre Velours et clique sur « Créer ». Il installe tout seul « Velours Micro » et « Velours Audio » : accepte les fenêtres de Windows, puis redémarre si Velours te le demande.
+3. Dans Discord ou ton jeu, laisse le micro sur « Default » : tant que Velours est ouvert, « Velours Micro » est le micro par défaut de Windows. Ton vrai micro revient quand tu quittes Velours.
+
+« Velours Micro » et « Velours Audio » viennent de [VB-CABLE](https://www.vb-cable.com) et de [Voicemeeter](https://www.voicemeeter.com), de VB-Audio. Ce sont des « donationware » : tous les dons sont bienvenus. Laisse l'application Voicemeeter fermée : Velours emprunte sa sortie son.
 
 ## Fabriquer soi-même
 
