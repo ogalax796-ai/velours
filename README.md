@@ -3,11 +3,12 @@
 Une petite table de mixage pour Windows : elle embellit ta voix et règle le son de ton casque, sans avoir besoin de la carte graphique.
 
 - **Ma voix** : 10 styles (Studio, Podcast, Radio…), basses, chaleur, clarté, hauteur, anti-bruit par IA (RNNoise).
-- **Effets de voix** : autotune, réverb, écho, chorale, robot, téléphone… et 14 styles tout prêts.
+- **Changer ma voix** : 14 vraies transformations (Démon, Alien, Autotune, Robot, Femme, Enfant, Monstre…), sans écho. La note et la taille de la gorge se règlent séparément.
+- **Ambiance** : 9 lieux (Concert, Grotte, Téléphone, Mégaphone…), réverb et écho.
 - **Voix Studio NVIDIA** (en option) : avec une carte RTX 3060 ou mieux et [NVIDIA Broadcast](https://www.nvidia.com/broadcast-app/) 2.3, un bouton fait passer ta voix par leur IA.
 - **Mon casque** : 10 styles (Musique, Basses +, Rap, Jeu, Film…) pour tout le son du PC.
 - **Près de l'heure** : la croix cache la fenêtre, Velours continue. Clique sur son icône pour le rouvrir, clic droit pour quitter.
-- **Mises à jour** : clique sur « Version » en bas à gauche.
+- **Mises à jour** : clique sur « Version » en bas à droite.
 
 ## Installer
 
