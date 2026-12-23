@@ -1,5 +1,5 @@
-//! What Windows loads inside the real microphone: it hands the voice to Velours and puts the
-//! answer in its place, for every program that listens. Without Velours, the voice passes untouched.
+//! What Windows loads inside the real microphone and the real headset: it hands the sound to Velours
+//! and puts the answer in its place, for every program. Without Velours, the sound passes untouched.
 //!
 //! It runs inside the sound engine of Windows, so it stays tiny: no effect lives here, nothing is
 //! allocated while sound passes, and nothing in it can fail loudly. The objects are written by
@@ -7,7 +7,7 @@
 #[path = "../../src/bridge.rs"]
 mod bridge;
 
-use bridge::{CLSID, Reader, Shared, guid_of};
+use bridge::{CLSID, HEADSET, Reader, Shared, guid_of};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::{AcqRel, Relaxed}};
@@ -40,10 +40,10 @@ fn open_bridge() -> Option<Shared> {
     let mut name = [0u16; 512];
     let n = unsafe { GetModuleFileNameW(Some(module.into()), &mut name) } as usize;
     let path = std::path::PathBuf::from(String::from_utf16_lossy(&name[..n]));
-    Shared::open(&path.with_file_name(bridge::FILE)).filter(|b| b.version.load(Relaxed) == bridge::VERSION)
+    Shared::open(&path.with_file_name(bridge::FILE)).filter(|b| b[0].version.load(Relaxed) == bridge::VERSION)
 }
 
-/// One module in one microphone. The first five fields are what COM sees.
+/// One module in one device. The first five fields are what COM sees.
 #[repr(C)]
 struct Module {
     own: *const IUnknown_Vtbl,
@@ -63,6 +63,8 @@ struct Module {
 struct State {
     guid: Option<[u32; 4]>,
     bridge: Option<Shared>,
+    /// Which of the two bridges leads here.
+    side: usize,
     channels: usize,
     rate: u32,
     reader: Reader,
@@ -88,23 +90,38 @@ impl Watch {
 }
 
 impl State {
+    fn step(&self, i: usize, to: impl Fn(u32) -> u32) {
+        let Some(both) = &self.bridge else { return };
+        // Whoever is not the known microphone is, or wants to be, the headset.
+        let side = !self.guid.is_some_and(|g| both[0].aims_at(g)) as usize;
+        both[side].steps[i].store(to(both[side].steps[i].load(Relaxed)), Relaxed);
+    }
     /// `sound` holds whole frames of `channels` samples.
     fn run(&mut self, id: u32, sound: &mut [f32]) {
-        let (Some(bridge), Some(guid)) = (&self.bridge, self.guid) else { return };
+        let (Some(both), Some(guid)) = (&self.bridge, self.guid) else { return };
+        let found = both.iter().position(|b| b.aims_at(guid));
+        self.side = found.unwrap_or(self.side);
+        let (bridge, headset) = (&both[self.side], self.side == HEADSET);
         let channels = self.channels.max(1);
         let n = (sound.len() / channels) as u32;
         let patience = self.rate / 10;
-        let mine = bridge.aims_at(guid);
+        // The app answers in stereo: it would throw away the other speakers.
+        if headset && channels > 2 {
+            return;
+        }
+        let mine = found.is_some();
 
         let quiet = self.owner.still_for(bridge.module_beat.load(Relaxed), n) > patience;
         if mine && (quiet || bridge.owner.load(Relaxed) == id) {
             bridge.owner.store(id, Relaxed);
             bridge.rate.store(self.rate, Relaxed);
-            bridge.mic.write(sound.chunks_exact(channels).map(|f| [f.iter().sum::<f32>() / channels as f32]));
+            bridge.heard.write(sound.chunks_exact(channels).map(|f| if channels == 2 { [f[0], f[1]] } else { [f.iter().sum::<f32>() / channels as f32; 2] }));
             self.owner.last = bridge.module_beat.fetch_add(1, AcqRel).wrapping_add(1);
             self.owner.still = 0;
         }
 
+        // Two modules hear the same voice, but each program plays its own sound: only one is answered.
+        let mine = mine && (!headset || bridge.owner.load(Relaxed) == id);
         let alive = self.app.still_for(bridge.app_beat.load(Relaxed), n) < patience && mine;
         if !alive && self.share == 0.0 {
             self.reader.restart();
@@ -223,7 +240,7 @@ unsafe extern "system" fn registration(_: Raw, out: *mut *mut APO_REG_PROPERTIES
     }
 }
 
-/// Which microphone this is. Without an answer, the voice passes untouched.
+/// Which device this is. Without an answer, the voice passes untouched.
 unsafe extern "system" fn initialize(this: Raw, size: u32, data: *const u8) -> HRESULT {
     unsafe {
         let state = &mut *module::<1>(this).state.get();
@@ -240,6 +257,11 @@ unsafe extern "system" fn initialize(this: Raw, size: u32, data: *const u8) -> H
             let _ = PropVariantClear(&mut value);
         }
         state.bridge = open_bridge();
+        state.step(0, |n| n + 1);
+        if let Some(guid) = state.guid {
+            state.step(1, |n| n + 1);
+            state.step(6, |_| guid[0]);
+        }
         S_OK
     }
 }
@@ -261,13 +283,16 @@ unsafe fn floats(format: Raw) -> Option<(usize, u32)> {
             .then_some((f.dwSamplesPerFrame as usize, f.fFramesPerSecond as u32))
     }
 }
-unsafe extern "system" fn accepts(_: Raw, other: Raw, wanted: Raw, out: *mut Raw) -> HRESULT {
+unsafe extern "system" fn accepts(this: Raw, other: Raw, wanted: Raw, out: *mut Raw) -> HRESULT {
     unsafe {
         if wanted.is_null() || out.is_null() {
             return E_POINTER;
         }
         *out = std::ptr::null_mut();
-        let Some(format) = floats(wanted) else { return APOERR_FORMAT_NOT_SUPPORTED };
+        let Some(format) = floats(wanted) else {
+            (*module::<1>(this).state.get()).step(2, |n| n + 1);
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        };
         if !other.is_null() && floats(other) != Some(format) {
             // Suggest the format of the other side, if it will do.
             if floats(other).is_none() {
@@ -309,9 +334,13 @@ unsafe extern "system" fn lock(this: Raw, ins: u32, input: *const *const APO_CON
         (state.channels, state.rate) = a;
         state.reader.restart();
         state.share = 0.0;
+        state.step(3, |n| n + 1);
+        state.step(4, |_| a.0 as u32);
         // Both count as stopped until they move.
         (state.app.still, state.owner.still) = (u32::MAX, u32::MAX);
-        if let Some(b) = &state.bridge {
+        if let (Some(both), Some(guid)) = (&state.bridge, state.guid) {
+            state.side = both.iter().position(|b| b.aims_at(guid)).unwrap_or(0);
+            let b = &both[state.side];
             (state.app.last, state.owner.last) = (b.app_beat.load(Relaxed), b.module_beat.load(Relaxed));
         }
         S_OK
@@ -329,6 +358,7 @@ unsafe extern "system" fn process(this: Raw, ins: u32, input: *const *const APO_
         let me = module::<2>(this);
         let state = &mut *me.state.get();
         let (from, to) = (&**input, &mut **output);
+        state.step(5, |n| n.wrapping_add(1));
         let samples = from.u32ValidFrameCount as usize * state.channels.max(1);
         to.u32ValidFrameCount = from.u32ValidFrameCount;
         to.u32BufferFlags = from.u32BufferFlags;
@@ -484,8 +514,8 @@ mod tests {
         let path = std::env::current_exe().unwrap().with_file_name(bridge::FILE);
         std::fs::write(&path, vec![0u8; bridge::SIZE]).unwrap();
         let b = Shared::open(&path).unwrap();
-        b.version.store(bridge::VERSION, Relaxed);
-        b.aim(guid_of(MIC).unwrap());
+        b[0].version.store(bridge::VERSION, Relaxed);
+        b[0].aim(guid_of(MIC).unwrap());
         b
     }
 
@@ -544,10 +574,10 @@ mod tests {
 
     /// The app: turns everything upside down, so that its answer cannot be mistaken.
     fn answer(b: &Shared, seen: &mut u32) {
-        let end = b.mic.end();
-        b.answer.write((0..end.wrapping_sub(*seen)).map(|i| [-b.mic.at(seen.wrapping_add(i))[0]; 2]));
+        let end = b[0].heard.end();
+        b[0].answer.write((0..end.wrapping_sub(*seen)).map(|i| b[0].heard.at(seen.wrapping_add(i)).map(|x| -x)));
         *seen = end;
-        b.app_beat.fetch_add(1, Relaxed);
+        b[0].app_beat.fetch_add(1, Relaxed);
     }
 
     #[test]
@@ -561,7 +591,7 @@ mod tests {
                 assert_eq!(before, after);
             }
         }
-        assert!(b.mic.end() > 0, "the app can listen");
+        assert!(b[0].heard.end() > 0, "the app can listen");
         assert_eq!(OBJECTS.load(Relaxed), 0, "nothing is left behind");
     }
 
@@ -614,14 +644,14 @@ mod tests {
     fn another_microphone_is_left_alone() {
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let b = app_side();
-        b.aim([1, 2, 3, 4]);
+        b[0].aim([1, 2, 3, 4]);
         let mut m = Playing::new(1);
         for _ in 0..50 {
-            b.app_beat.fetch_add(1, Relaxed);
+            b[0].app_beat.fetch_add(1, Relaxed);
             let (before, after) = m.block(480, true);
             assert_eq!(before, after);
         }
-        assert_eq!(b.mic.end(), 0);
+        assert_eq!(b[0].heard.end(), 0);
     }
 
     #[test]
@@ -633,11 +663,38 @@ mod tests {
             one.block(480, true);
             two.block(480, true);
         }
-        assert!((49 * 480..=51 * 480).contains(&b.mic.end()), "{}", b.mic.end() / 480);
+        assert!((49 * 480..=51 * 480).contains(&b[0].heard.end()), "{}", b[0].heard.end() / 480);
         drop(one);
-        let before = b.mic.end();
+        let before = b[0].heard.end();
         (0..50).for_each(|_| drop(two.block(480, true)));
-        assert!(b.mic.end() - before > 30 * 480, "the other one takes over");
+        assert!(b[0].heard.end() - before > 30 * 480, "the other one takes over");
+    }
+
+    /// Two programs, or one in 7.1: only what the app can answer for is replaced, and in stereo.
+    #[test]
+    fn the_headset_keeps_its_sides_and_its_programs() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let b = app_side();
+        b[0].aim([0; 4]);
+        b[HEADSET].aim(guid_of(MIC).unwrap());
+        let (mut one, mut two, mut wide, mut seen) = (Playing::new(2), Playing::new(2), Playing::new(8), 0);
+        for k in 0..100 {
+            let (before, after) = one.block(480, true);
+            let end = b[HEADSET].heard.end();
+            // Left goes quiet, right is turned upside down: neither may leak into the other.
+            b[HEADSET].answer.write((0..end.wrapping_sub(seen)).map(|i| [0.0, -b[HEADSET].heard.at(seen.wrapping_add(i))[1]]));
+            seen = end;
+            b[HEADSET].app_beat.fetch_add(1, Relaxed);
+            for other in [&mut two, &mut wide] {
+                let (before, after) = other.block(480, true);
+                assert_eq!(before, after, "another sound must stay what it is");
+            }
+            if k > 6 {
+                assert!(before != after && after.iter().all(|x| *x == 0.0));
+            }
+        }
+        assert_eq!(b[0].heard.end(), 0, "nothing goes to the microphone");
+        assert_eq!(b[HEADSET].heard.end(), 100 * 480, "a single one writes");
     }
 
     /// The engine wraps the module in an object of its own.
