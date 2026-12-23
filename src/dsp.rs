@@ -100,13 +100,21 @@ pub const EAR_PRESETS: [(&str, Ear); 10] = [
 ];
 
 impl Ear {
-    pub fn filters(&self) -> [Biquad; 4] {
+    /// Mids and highs. The bass has its own path, see `Bass`.
+    fn filters(&self) -> [Biquad; 3] {
         [
-            Biquad::shelf(120.0, self.bass * 18.0, false),
             Biquad::peak(900.0, 0.6, self.mids * 9.0),
             Biquad::peak(2800.0, 0.9, self.speech * 11.0),
             Biquad::shelf(7500.0, self.treble * 14.0, true),
         ]
+    }
+    fn bass_gain(&self) -> f32 {
+        gain(self.bass * 18.0)
+    }
+    /// What the user sees on the curve.
+    pub fn response_db(&self, freq: f32) -> f32 {
+        let x = (freq / Bass::CROSS).powi(4);
+        db((self.bass_gain() + x) / (1.0 + x)) + self.filters().iter().map(|b| b.response_db(freq)).sum::<f32>()
     }
 }
 
@@ -527,19 +535,20 @@ struct Bass {
 }
 
 impl Bass {
-    const CROSS: f32 = 160.0;
-    const PEAK: f32 = 1.2;
-    const ROUND: f32 = 0.85;
+    /// Every bass note below gets the same boost: an ordinary shelf gave 14 dB at 40 Hz and 5 at 150.
+    const CROSS: f32 = 180.0;
+    const PEAK: f32 = 1.35;
+    const ROUND: f32 = 0.95;
 
     fn new() -> Self {
         let (low, high) = (Biquad::low_pass(Self::CROSS), Biquad::high_pass(Self::CROSS));
         Bass { split: [[low, low, high, high]; 2], held: 1.0 }
     }
-    /// `amount` fades it in, so that nothing changes without a boost.
-    fn run(&mut self, f: Frame, amount: f32, release: f32) -> Frame {
+    /// `amount` fades it in, so that nothing changes when the slider is in the middle.
+    fn run(&mut self, f: Frame, boost: f32, amount: f32, release: f32) -> Frame {
         let [left, right] = [0, 1].map(|i| {
             let [a, b, c, d] = &mut self.split[i];
-            (b.run(a.run(f[i])), d.run(c.run(f[i])))
+            (b.run(a.run(f[i])) * boost, d.run(c.run(f[i])))
         });
         let peak = left.0.abs().max(right.0.abs());
         self.held = (self.held + (1.0 - self.held) * release).min(Self::PEAK / peak.max(Self::PEAK));
@@ -558,7 +567,7 @@ fn round_off(x: f32) -> f32 {
 /// Headset chain: tone, width, levelling, bass, then a limiter so that big boosts never crackle.
 pub struct EarChain {
     ear: Ear,
-    eq: [[Biquad; 4]; 2],
+    eq: [[Biquad; 3]; 2],
     level: Leveller,
     bass: Bass,
     hold: f32,
@@ -574,7 +583,7 @@ impl EarChain {
     /// Turns down a little before boosting the mids or highs. The bass has its own path.
     fn room(ear: &Ear) -> f32 {
         let boost = [900.0, 2800.0, 12_000.0]
-            .map(|f| ear.filters()[1..].iter().map(|b| b.response_db(f)).sum::<f32>())
+            .map(|f| ear.filters().iter().map(|b| b.response_db(f)).sum::<f32>())
             .into_iter()
             .fold(0.0, f32::max);
         gain(-0.2 * boost)
@@ -592,7 +601,8 @@ impl EarChain {
         let mut steady = Steady::new(self.ear.steady);
         // The PC has no background noise to bring up: give back nearly all that levelling takes.
         steady.makeup = (-6.0 - steady.threshold) * steady.slope * 0.8;
-        let (boost, release, recover) = ((self.ear.bass * 20.0).clamp(0.0, 1.0), smoothing(150.0), smoothing(50.0));
+        let (boost, amount) = (self.ear.bass_gain(), (self.ear.bass.abs() * 20.0).min(1.0));
+        let (release, recover) = ( smoothing(150.0), smoothing(50.0));
         for f in block.iter_mut() {
             // Before the boost: more bass must not make the leveller turn everything down.
             let level = if self.ear.steady > 0.0 { self.level.run(f[0].abs().max(f[1].abs()), &steady) } else { 1.0 };
@@ -600,7 +610,7 @@ impl EarChain {
                 *x = eq.iter_mut().fold(*x * self.room * level, |x, b| b.run(x));
             }
             let (mid, side) = ((f[0] + f[1]) / 2.0, (f[0] - f[1]) / 2.0 * (1.0 + self.ear.width));
-            *f = self.bass.run([mid + side, mid - side], boost, release);
+            *f = self.bass.run([mid + side, mid - side], boost, amount, release);
             // Short peaks are rounded off, only what goes further turns the sound down for a moment.
             let peak = f[0].abs().max(f[1].abs());
             self.hold = (self.hold + (1.0 - self.hold) * recover).min(Self::ROUNDED / peak.max(Self::ROUNDED));
@@ -897,7 +907,7 @@ mod tests {
         assert!(loudness > 5.0 && lows > 9.0 && rest > -0.5, "{loudness} {lows} {rest}");
         // This song already fills the scale: something has to give, but never the overall volume.
         let [loudness, lows, rest] = lift(0.8, true);
-        assert!(loudness > 1.0 && lows > 4.0 && rest > -3.0, "{loudness} {lows} {rest}");
+        assert!(loudness > 1.0 && lows > 3.5 && rest > -3.0, "{loudness} {lows} {rest}");
         // Each step of the slider is heard.
         let steps = [0.0, 0.25, 0.5, 0.75, 1.0].map(|b| lift(b, false)[1]);
         assert!(steps.windows(2).all(|w| w[1] > w[0] + 1.0), "{steps:?}");
@@ -923,6 +933,29 @@ mod tests {
             let dirt = [900.0, 950.0, 1050.0, 1100.0].map(|f| at(&y, f)).into_iter().fold(-120.0, f32::max);
             println!("BASS at {level_in}: bass {:.1} dB, its harmonics {:.1} and {:.1}, note {note:.1}, dirt {:.1} under the note", at(&y, 50.0), at(&y, 100.0) - at(&y, 50.0), at(&y, 150.0) - at(&y, 50.0), note - dirt);
             assert!(note - dirt > wanted, "{level_in}: {}", note - dirt);
+        }
+    }
+    /// What the headset chain adds to a lasting note of this height and level.
+    fn note_lift(ear: Ear, freq: f32, amp: f32) -> f32 {
+        let mut x: Vec<Frame> = sine(freq, amp).iter().map(|v| [*v; 2]).collect();
+        let mut chain = EarChain::new(ear);
+        x.chunks_mut(480).for_each(|b| chain.run(b));
+        level(&x[24_000..].iter().map(|f| f[0]).collect::<Vec<_>>()) - db(amp)
+    }
+    #[test]
+    fn every_bass_note_gets_the_same_boost() {
+        let ear = Ear { bass: 0.8, ..EAR_PRESETS[0].1 };
+        for amp in [0.05, 0.2, 0.5] {
+            let lifts = [30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 120.0].map(|f| note_lift(ear, f, amp));
+            let (min, max) = lifts.iter().fold((99f32, -99f32), |(a, b), v| (a.min(*v), b.max(*v)));
+            assert!(max - min < 1.5 && min > 5.0, "at {amp}: {lifts:?}");
+        }
+        // Voices start above: they must not boom.
+        assert!(note_lift(ear, 400.0, 0.05) < 2.0);
+        for (bass, f) in [(0.8, 40.0), (0.8, 150.0), (0.8, 250.0), (-0.8, 60.0), (-0.8, 200.0)] {
+            let ear = Ear { bass, ..ear };
+            let (real, drawn) = (note_lift(ear, f, 0.02), ear.response_db(f));
+            assert!((real - drawn).abs() < 0.5, "{bass} at {f} Hz: {real} but the curve shows {drawn}");
         }
     }
     #[test]

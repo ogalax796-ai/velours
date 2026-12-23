@@ -7,7 +7,7 @@ mod nvidia;
 mod tray;
 mod update;
 
-use dsp::{Biquad, EAR_PRESETS, PRESETS};
+use dsp::{EAR_PRESETS, PRESETS};
 use eframe::egui::*;
 use engine::{HEADSET, PC, Settings, Shared, VIRTUAL, VOICE};
 use fx::FX_PRESETS;
@@ -128,7 +128,7 @@ fn slider(ui: &Ui, rect: Rect, name: &str, value: &mut f32, reset: f32, shown: S
 }
 
 /// What the tone controls do to the sound, from 40 Hz to 16 kHz. It glows with the sound.
-fn curve(ui: &Ui, rect: Rect, eq: &[Biquad], on: bool, color: Color32, level: f32) {
+fn curve(ui: &Ui, rect: Rect, response_db: impl Fn(f32) -> f32, on: bool, color: Color32, level: f32) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 10, GROOVE);
     let y = |db: f32| remap_clamp(db, -20.0..=20.0, rect.bottom()..=rect.top());
@@ -141,7 +141,7 @@ fn curve(ui: &Ui, rect: Rect, eq: &[Biquad], on: bool, color: Color32, level: f3
     for i in 0..=N {
         let t = i as f32 / N as f32;
         let freq = 40.0 * 400f32.powf(t);
-        let db = if on { eq.iter().map(|b| b.response_db(freq)).sum() } else { 0.0 };
+        let db = if on { response_db(freq) } else { 0.0 };
         let top = pos2(rect.left() + rect.width() * t, y(db));
         line.push(top);
         mesh.colored_vertex(top, color.gamma_multiply(glow));
@@ -397,7 +397,7 @@ impl App {
         }
         Self::preset_pills(ui, area, &EAR_PRESETS, e, green);
         let rect = Rect::from_min_size(area.left_top() + vec2(0.0, 136.0), vec2(area.width(), 112.0));
-        curve(ui, rect, &e.filters(), e.on, green, self.levels[HEADSET]);
+        curve(ui, rect, |f| e.response_db(f), e.on, green, self.levels[HEADSET]);
         let color = if e.on { green } else { DIM };
         for (i, (name, value)) in
             [("Basses", &mut e.bass), ("Médiums", &mut e.mids), ("Voix et détails", &mut e.speech), ("Aigus", &mut e.treble)]
@@ -436,7 +436,7 @@ impl App {
         let auto_tone = self.shared.auto_tone.each_ref().map(|db| f32::from_bits(db.load(Relaxed)));
         let rect = Rect::from_min_size(area.left_top() + vec2(0.0, 136.0), vec2(area.width(), 112.0));
         let eq: Vec<_> = v.filters().into_iter().chain(dsp::auto_eq(auto_tone)).collect();
-        curve(ui, rect, &eq, v.on, PEACH, self.levels[VOICE]);
+        curve(ui, rect, |f| eq.iter().map(|b| b.response_db(f)).sum(), v.on, PEACH, self.levels[VOICE]);
 
         let color = if v.on { PEACH } else { DIM };
         let cell = |col, row| Self::cell(area, col, row);
