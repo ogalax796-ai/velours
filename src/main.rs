@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod create;
 mod dsp;
 mod ears;
 mod engine;
@@ -31,7 +32,7 @@ const CHANNELS: [(&str, Icon, Color32, f32); 4] = [
     ("Ma voix", Icon::Mic, Color32::from_rgb(0xF0, 0x5A, 0x5E), 2.0),
     ("Son du PC", Icon::Screen, Color32::from_rgb(0x4F, 0x8D, 0xE8), 2.0),
     ("Casque", Icon::Headphones, Color32::from_rgb(0x1F, 0xAE, 0x86), 1.0),
-    ("Micro virtuel", Icon::Bubble, Color32::from_rgb(0x8C, 0x66, 0xE8), 2.0),
+    (ears::MIC_NAME, Icon::Bubble, Color32::from_rgb(0x8C, 0x66, 0xE8), 2.0),
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -155,7 +156,10 @@ impl App {
         }
         let mut devices = self.shared.devices.lock().unwrap();
         devices.inputs = vec![("a".into(), "Microphone (USB)".into())];
-        devices.outputs = vec![("b".into(), "Casque (USB)".into()), ("c".into(), "CABLE Input (VB-Audio Virtual Cable)".into())];
+        devices.outputs = vec![("b".into(), "Casque (USB)".into()), ("c".into(), "Velours Micro (VB-Audio Virtual Cable)".into()), ("d".into(), "Velours Audio (VB-Audio Voicemeeter VAIO)".into())];
+        if var("VELOURS_NEUF") == "1" {
+            devices.outputs.truncate(1);
+        }
         let mut s = self.shared.settings.lock().unwrap();
         (s.mic, s.headset, s.cable) = (Some("a".into()), Some("b".into()), Some("c".into()));
         s.volume = [1.3, 1.0, 0.7, 1.0];
@@ -373,7 +377,6 @@ impl App {
         for (i, (label, note, list, picked)) in [
             ("Micro", "Celui dans lequel tu parles", &devices.inputs, &mut s.mic),
             ("Casque", "Là où tu écoutes", &devices.outputs, &mut s.headset),
-            ("Micro virtuel", "Ce que tes amis entendent", &devices.outputs, &mut s.cable),
         ]
         .into_iter()
         .enumerate()
@@ -395,18 +398,33 @@ impl App {
                 }
             });
         }
-        let todo = ears::to_rename(&devices, &s.cable);
-        if !todo.is_empty() {
-            ui.painter().text(pos2(LEFT, 532.0), Align2::LEFT_CENTER, "Noms dans Windows et Discord", semibold(16.0), INK);
-            ui.painter().text(pos2(LEFT, 554.0), Align2::LEFT_CENTER, "Plus faciles à retrouver", regular(14.0), INK.gamma_multiply(0.82));
-            if look::chip(ui, Rect::from_min_size(pos2(LEFT + 264.0, 524.0), vec2(WIDTH - 264.0, 38.0)), "Renommer en « Velours Micro »", true, SAPPHIRE) {
-                let shared = self.shared.clone();
-                std::thread::spawn(move || {
-                    *shared.ear_error.lock().unwrap() = ears::rename(todo).err().map(|e| format!("Windows a refusé de renommer : {e}"));
-                    shared.rescan.store(true, Relaxed);
-                });
+        let missing = create::missing(&devices);
+        for (i, (label, note, ready)) in [
+            (ears::MIC_NAME, "Ta voix, pour tes amis", "Prêt : Windows l'utilise par défaut"),
+            (ears::HEADSET_NAME, "Le son du PC, avant ton casque", "Prêt : Velours s'en sert tout seul"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 300.0 + 74.0 * (i + 2) as f32;
+            let p = ui.painter();
+            p.text(pos2(LEFT, y - 10.0), Align2::LEFT_CENTER, label, semibold(16.0), INK);
+            p.text(pos2(LEFT, y + 12.0), Align2::LEFT_CENTER, note, regular(14.0), INK.gamma_multiply(0.82));
+            let (color, text) = if missing[i] { (RED, "Pas encore créé") } else { (EMERALD.sheen, ready) };
+            p.circle_filled(pos2(LEFT + 274.0, y), 4.5, color);
+            p.text(pos2(LEFT + 290.0, y), Align2::LEFT_CENTER, text, regular(14.0), INK);
+        }
+        if missing.contains(&true) {
+            let busy = matches!(*self.shared.making.lock().unwrap(), create::State::Busy(_));
+            let label = if busy { "Création en cours…" } else { "Créer mes appareils Velours" };
+            if look::chip(ui, Rect::from_min_size(pos2(LEFT + 264.0, 566.0), vec2(WIDTH - 264.0, 38.0)), label, !busy, SAPPHIRE) {
+                create::start(self.shared.clone());
             }
         }
+        // VB-Audio asks for this wherever its drivers are installed by another program.
+        let credit = "Ces deux appareils viennent de VB-CABLE (vb-cable.com) et de Voicemeeter (voicemeeter.com), de VB-Audio : des « donationware », tous les dons sont bienvenus.";
+        let credit = ui.painter().layout(credit.into(), regular(13.0), INK.gamma_multiply(0.82), WIDTH - 24.0);
+        ui.painter().galley(pos2(LEFT, 632.0), credit, INK);
     }
 
     /// The four volumes, always there whatever the page.
@@ -439,10 +457,16 @@ impl App {
         let shared = &self.shared;
         let error = [&shared.error, &shared.ear_error, &shared.nvidia_error].into_iter().find_map(|e| e.lock().unwrap().clone());
         let stray = shared.devices.lock().unwrap().stray_default.clone();
+        let making = shared.making.lock().unwrap().clone();
         const SOUND: (&str, &str) = ("Réglages son", "ms-settings:sound");
+        const CREATE: (&str, &str) = ("Créer", "");
         let (color, text, button) = match (error, stray) {
-            (Some(e), _) if e.starts_with("VB-CABLE") => (RED, e, Some(("Installer", "https://vb-audio.com/Cable/"))),
-            (Some(e), _) if e.contains("Voicemeeter (gratuit)") => (RED, e, Some(("Installer", "https://vb-audio.com/Voicemeeter/"))),
+            _ if let create::State::Busy(what) = &making => (SAPPHIRE.sheen, what.clone(), None),
+            _ if let create::State::Failed(why) = &making => (RED, why.clone(), Some(CREATE)),
+            _ if making == create::State::Restart => {
+                (GARNET.sheen, "C'est installé. Redémarre ton PC pour voir tes appareils Velours.".into(), Some(("Un souci ?", "https://vb-audio.com/Cable/")))
+            }
+            (Some(e), _) if e.contains("n'existe pas encore") => (RED, e, Some(CREATE)),
             (Some(e), _) if e.starts_with("La Voix Studio") => (RED, e, Some(("Installer", "https://www.nvidia.com/broadcast-app/"))),
             (Some(e), _) => (RED, e, Some(SOUND)),
             (None, Some(name)) => {
@@ -482,8 +506,12 @@ impl App {
         }
         if let Some((label, link)) = button {
             let rect = Rect::from_min_size(pos2(SIZE.x - 28.0 - 110.0, 662.0), vec2(110.0, 34.0));
-            if look::chip(ui, rect, label, false, hue) {
-                let _ = Command::new("explorer.exe").arg(link).spawn();
+            if look::chip(ui, rect, label, link.is_empty(), hue) {
+                if link.is_empty() {
+                    create::start(shared.clone());
+                } else {
+                    let _ = Command::new("explorer.exe").arg(link).spawn();
+                }
             }
         }
     }
@@ -701,7 +729,7 @@ fn main() -> eframe::Result {
     let restore = |owner| {
         let _ = std::thread::spawn(move || {
             let _ = wasapi::initialize_mta().ok();
-            ears::restore(owner);
+            ears::BOTH.into_iter().for_each(|way| ears::restore(owner, way));
         })
         .join();
     };
@@ -933,6 +961,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Never clicks: the button installs for real.
+    #[test]
+    fn offers_to_create_only_what_is_missing() {
+        let mut desk = Desk::new();
+        desk.click("page Réglages");
+        let offered = |desk: &mut Desk, outputs: &[&str]| {
+            desk.app.shared.devices.lock().unwrap().outputs = outputs.iter().map(|n| (n.to_string(), n.to_string())).collect();
+            desk.frame(vec![]);
+            desk.frame(vec![]);
+            desk.controls().iter().any(|(n, _)| n == "chip Créer mes appareils Velours")
+        };
+        assert!(offered(&mut desk, &["Casque (USB)"]));
+        assert!(offered(&mut desk, &["Casque (USB)", "Velours Micro (VB-Audio Virtual Cable)"]));
+        assert!(!offered(&mut desk, &["Casque (USB)", "Velours Micro (VB-Audio Virtual Cable)", "Velours Audio (VB-Audio Voicemeeter VAIO)"]));
     }
 
     #[test]

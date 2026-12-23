@@ -41,6 +41,8 @@ const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2b
 const ROLES: [(Role, ERole); 3] =
     [(Role::Console, eConsole), (Role::Multimedia, eMultimedia), (Role::Communications, eCommunications)];
 
+pub const BOTH: [Direction; 2] = [Direction::Render, Direction::Capture];
+
 fn set_default(id: &str, role: ERole) -> Res<()> {
     unsafe {
         let policy: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)?;
@@ -52,7 +54,12 @@ fn set_default(id: &str, role: ERole) -> Res<()> {
 /// A virtual device of its own would need a driver signed by Microsoft. Windows can rename the
 /// ones of VB-CABLE and Voicemeeter instead, as its own sound settings do.
 pub const MIC_NAME: &str = "Velours Micro";
-const HEADSET_NAME: &str = "Velours Casque";
+pub const HEADSET_NAME: &str = "Velours Audio";
+
+/// The device that carries the voice, seen from either end, whatever its name has become.
+pub fn cable(list: &[(String, String)]) -> Option<String> {
+    list.iter().find(|(_, n)| n.contains("VB-Audio Virtual Cable") && !n.starts_with("CABLE In 16")).map(|(id, _)| id.clone())
+}
 
 /// The virtual devices still under their original name, with the one to give them.
 pub fn to_rename(devices: &Devices, cable: &Option<String>) -> Vec<(String, &'static str)> {
@@ -87,29 +94,49 @@ pub fn rename(devices: Vec<(String, &'static str)>) -> Res<()> {
     Ok(())
 }
 
-/// Who redirected the sound, where to, and the three outputs to put back.
-fn note_path() -> PathBuf {
-    settings_dir().join("sortie-d-origine.txt")
+/// Who took the place of the default device, with which one, and the three to put back.
+fn note_path(way: Direction) -> PathBuf {
+    settings_dir().join(if way == Direction::Render { "sortie-d-origine.txt" } else { "micro-d-origine.txt" })
 }
-fn current(all: &DeviceEnumerator, role: Role) -> String {
-    all.get_default_device_for_role(Direction::Render, role).and_then(|d| d.get_id()).unwrap_or_default()
+fn current(all: &DeviceEnumerator, way: Direction, role: Role) -> String {
+    all.get_default_device_for_role(way, role).and_then(|d| d.get_id()).unwrap_or_default()
 }
 
-fn redirect(all: &DeviceEnumerator, landing: &str) -> Res<()> {
-    let before = ROLES.map(|(role, _)| current(all, role));
+pub fn defaults(all: &DeviceEnumerator, way: Direction) -> [String; 3] {
+    ROLES.map(|(role, _)| current(all, way, role))
+}
+pub fn put_back(all: &DeviceEnumerator, way: Direction, before: &[String; 3]) {
+    for ((before, now), (_, role)) in before.iter().zip(defaults(all, way)).zip(ROLES) {
+        if *before != now && !before.is_empty() {
+            let _ = set_default(before, role);
+        }
+    }
+}
+
+/// Programs set to the default microphone get the voice without being told. `real` is the one to
+/// give back where ours already was the default: without Velours it is silent.
+pub fn offer_mic(all: &DeviceEnumerator, real: &str) -> Res<()> {
+    let Some(mic) = cable(&list(all, Direction::Capture)?) else { return Ok(()) };
+    let before = defaults(all, Direction::Capture).map(|id| if id == mic { real.into() } else { id });
+    redirect(all, Direction::Capture, &mic, before)
+}
+
+fn redirect(all: &DeviceEnumerator, way: Direction, landing: &str, before: [String; 3]) -> Res<()> {
     // Written before anything changes: a crash at any later point can be undone.
     std::fs::create_dir_all(settings_dir())?;
-    std::fs::write(note_path(), format!("{}\n{landing}\n{}", std::process::id(), before.join("\n")))?;
+    std::fs::write(note_path(way), format!("{}\n{landing}\n{}", std::process::id(), before.join("\n")))?;
     guard();
-    for (_, role) in ROLES {
-        set_default(landing, role)?;
+    for ((_, role), now) in ROLES.into_iter().zip(defaults(all, way)) {
+        if now != landing {
+            set_default(landing, role)?;
+        }
     }
     Ok(())
 }
 
-/// Puts the outputs back. With `owner`, only if that process made the change.
-pub fn restore(owner: Option<u32>) {
-    let Ok(note) = std::fs::read_to_string(note_path()) else { return };
+/// Puts the default devices back. With `owner`, only if that process made the change.
+pub fn restore(owner: Option<u32>, way: Direction) {
+    let Ok(note) = std::fs::read_to_string(note_path(way)) else { return };
     let mut lines = note.lines();
     if owner.is_some() && lines.next().and_then(|l| l.parse().ok()) != owner {
         return;
@@ -120,13 +147,15 @@ pub fn restore(owner: Option<u32>) {
     if let Ok(all) = DeviceEnumerator::new() {
         for ((role, e), before) in ROLES.into_iter().zip(lines) {
             // Leave it alone if the user has chosen another output in the meantime.
-            if current(&all, role) == landing && !before.is_empty() && before != landing {
+            if current(&all, way, role) == landing && !before.is_empty() && before != landing {
                 let _ = set_default(before, e);
             }
         }
     }
-    let _ = std::fs::remove_file(note_path());
-    let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, w!("Velours")) };
+    let _ = std::fs::remove_file(note_path(way));
+    if !BOTH.iter().any(|way| note_path(*way).exists()) {
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, &HSTRING::from(crate::instance())) };
+    }
 }
 
 const RUN_ONCE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce");
@@ -142,7 +171,7 @@ fn guard() {
     let repair = HSTRING::from(format!("\"{}\" --retablir", exe.display()));
     unsafe {
         let bytes = (repair.len() as u32 + 1) * 2;
-        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, w!("Velours"), REG_SZ.0, Some(repair.as_ptr().cast()), bytes);
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, &HSTRING::from(crate::instance()), REG_SZ.0, Some(repair.as_ptr().cast()), bytes);
     }
     WATCHER.call_once(|| {
         const NO_WINDOW: u32 = 0x0800_0000;
@@ -154,7 +183,7 @@ fn guard() {
 }
 
 /// A virtual output to borrow. Not the one that carries the voice: friends would hear the PC.
-fn landing(outputs: &[(String, String)], cable: &Option<String>) -> Option<String> {
+pub fn landing(outputs: &[(String, String)], cable: &Option<String>) -> Option<String> {
     outputs
         .iter()
         .find(|(id, name)| name.contains("VB-Audio") && !name.starts_with("CABLE In") && Some(id) != cable.as_ref())
@@ -168,7 +197,7 @@ pub fn run(shared: &Shared) {
         let ear = shared.settings.lock().unwrap().ear;
         // Pictures of the window must not move the user's sound.
         if ear.on && !cfg!(feature = "capture") && let Err(e) = session(shared) {
-            restore(None);
+            restore(None, Direction::Render);
             *shared.ear_error.lock().unwrap() = Some(e.to_string());
             std::thread::sleep(Duration::from_millis(1000));
         }
@@ -209,7 +238,7 @@ fn session(shared: &Shared) -> Res<()> {
     let outputs = list(&all, Direction::Render)?;
     let Some(landing) = landing(&outputs, &opened.1) else {
         shared.settings.lock().unwrap().ear.on = false;
-        return Err("Pour régler le casque, installe aussi Voicemeeter (gratuit) : Velours emprunte sa sortie.".into());
+        return Err("« Velours Audio » n'existe pas encore : il le faut pour régler ton casque.".into());
     };
     if outputs.iter().any(|(id, name)| *id == headset && is_virtual(name)) {
         shared.settings.lock().unwrap().ear.on = false;
@@ -226,7 +255,7 @@ fn session(shared: &Shared) -> Res<()> {
 
     // The live test listens beside the user's own sound instead of taking it over.
     if !cfg!(test) {
-        redirect(&all, &landing)?;
+        redirect(&all, Direction::Render, &landing, defaults(&all, Direction::Render))?;
     }
     *shared.ear_error.lock().unwrap() = None;
     let mut chain = EarChain::new(shared.settings.lock().unwrap().ear);
@@ -273,7 +302,7 @@ fn session(shared: &Shared) -> Res<()> {
             break on(&headset, Err(e));
         }
     };
-    restore(None);
+    restore(None, Direction::Render);
     result
 }
 
@@ -307,7 +336,7 @@ mod tests {
 
         let after = Devices {
             inputs: named(&["Velours Micro (VB-Audio Virtual Cable)"]),
-            outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "Velours Micro (VB-Audio Virtual Cable)", "Velours Casque (VB-Audio Voicemeeter VAIO)"]),
+            outputs: named(&["CABLE In 16ch (VB-Audio Virtual Cable)", "Velours Micro (VB-Audio Virtual Cable)", "Velours Audio (VB-Audio Voicemeeter VAIO)"]),
             stray_default: None,
         };
         let cable = Some("Velours Micro (VB-Audio Virtual Cable)".to_string());
@@ -342,26 +371,47 @@ mod tests {
         let _ = wasapi::initialize_mta().ok();
         let all = DeviceEnumerator::new().unwrap();
         for (role, _) in ROLES {
-            let d = all.get_device(&current(&all, role)).unwrap();
+            let d = all.get_device(&current(&all, Direction::Render, role)).unwrap();
             println!("EAR {role}: {} at {:?}", d.get_friendlyname().unwrap(), Volume::of(&d).unwrap().get().unwrap());
         }
-        println!("EAR note left behind: {}", note_path().exists());
+        println!("EAR note left behind: {}", note_path(Direction::Render).exists());
     }
 
-    /// Asks Windows for the outputs it already has, so that nothing audible changes.
+    /// Asks Windows for the devices it already has, so that nothing audible changes.
     #[test]
-    #[ignore = "needs sound devices"]
-    fn live_outputs_are_put_back() {
+    #[ignore = "needs sound devices; run with another APPDATA"]
+    fn live_defaults_are_put_back() {
         let _ = wasapi::initialize_mta().ok();
         let all = DeviceEnumerator::new().unwrap();
-        let before = ROLES.map(|(r, _)| current(&all, r));
-        redirect(&all, &before[0]).unwrap();
-        restore(Some(1));
-        assert!(note_path().exists(), "another process must not undo it");
-        restore(Some(std::process::id()));
-        assert!(!note_path().exists());
-        assert_eq!(current(&all, Role::Console), before[0]);
-        set_default(&before[2], eCommunications).unwrap();
+        for way in BOTH {
+            let before = defaults(&all, way);
+            redirect(&all, way, &before[0], before.clone()).unwrap();
+            restore(Some(1), way);
+            assert!(note_path(way).exists(), "another process must not undo it");
+            restore(Some(std::process::id()), way);
+            assert!(!note_path(way).exists());
+            put_back(&all, way, &before);
+            assert_eq!(defaults(&all, way), before);
+        }
+    }
+
+    /// The microphone changes for a moment, then comes back.
+    #[test]
+    #[ignore = "changes the default microphone for a second; run with another APPDATA"]
+    fn live_mic_is_offered_then_given_back() {
+        let _ = wasapi::initialize_mta().ok();
+        let all = DeviceEnumerator::new().unwrap();
+        let (before, inputs) = (defaults(&all, Direction::Capture), list(&all, Direction::Capture).unwrap());
+        let real = inputs.iter().find(|(_, n)| !is_virtual(n)).unwrap().0.clone();
+        offer_mic(&all, &real).unwrap();
+        let during = defaults(&all, Direction::Capture);
+        restore(None, Direction::Capture);
+        let after = defaults(&all, Direction::Capture);
+        put_back(&all, Direction::Capture, &before);
+        let ours = cable(&inputs).unwrap();
+        println!("MIC ours {ours}\nMIC before {before:?}\nMIC during {during:?}\nMIC after {after:?}");
+        assert!(during.iter().all(|id| *id == ours) && after.iter().all(|id| *id != ours));
+        assert_eq!(defaults(&all, Direction::Capture), before);
     }
 
     /// A quiet tone on the left only, into the virtual output. Widening makes it appear on the right,
@@ -371,7 +421,7 @@ mod tests {
     fn live_pc_sound_is_tuned_on_its_way_to_the_headset() {
         let _ = wasapi::initialize_mta().ok();
         let all = DeviceEnumerator::new().unwrap();
-        let headset = current(&all, Role::Console);
+        let headset = current(&all, Direction::Render, Role::Console);
         let wide = Ear { width: 1.0, ..EAR_PRESETS[0].1 };
         let outputs = list(&all, Direction::Render).unwrap();
         let landing = all.get_device(&landing(&outputs, &None).unwrap()).unwrap();

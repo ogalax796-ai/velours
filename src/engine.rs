@@ -6,6 +6,7 @@
 use crate::dsp::{Chain, Drift, Ear, Frame, Limiter, Voice};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use crate::ears;
 use crate::fx::{Fx, FxChain, Place};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -85,6 +86,8 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     pub ear_error: Mutex<Option<String>>,
     pub nvidia_error: Mutex<Option<String>>,
+    /// The installation of the virtual devices.
+    pub making: Mutex<crate::create::State>,
     /// The microphone made by NVIDIA Broadcast, while it replaces the real one.
     pub nvidia_mic: Mutex<Option<String>>,
     /// Highest level since the window last looked, as f32 bits (they sort like the floats).
@@ -104,6 +107,7 @@ impl Shared {
             error: Mutex::new(None),
             ear_error: Mutex::new(None),
             nvidia_error: Mutex::new(None),
+            making: Mutex::default(),
             nvidia_mic: Mutex::new(None),
             peaks: Default::default(),
             auto_tone: Default::default(),
@@ -141,6 +145,7 @@ pub fn run(shared: &Shared) {
             }
         }
     }
+    ears::restore(Some(std::process::id()), Direction::Capture);
 }
 
 fn explain(e: &dyn std::error::Error) -> String {
@@ -194,14 +199,19 @@ fn choose(saved: &Option<String>, list: &[(String, String)], default: &str, good
 
 fn scan(shared: &Shared, all: &DeviceEnumerator) -> Res<()> {
     let default = |d| all.get_default_device(d).and_then(|d| d.get_id()).unwrap_or_default();
-    let (inputs, outputs) = (list(all, Direction::Capture)?, list(all, Direction::Render)?);
+    let look = || Ok::<_, Box<dyn std::error::Error>>(Devices { inputs: list(all, Direction::Capture)?, outputs: list(all, Direction::Render)?, stray_default: None });
+    let mut found = look()?;
+    let todo = ears::to_rename(&found, &ears::cable(&found.outputs));
+    // Refused, they still work under their old name.
+    if !cfg!(test) && !todo.is_empty() && ears::rename(todo).is_ok() {
+        found = look()?;
+    }
+    let Devices { inputs, outputs, .. } = found;
     let default_out = default(Direction::Render);
     let mut s = shared.settings.lock().unwrap();
     s.mic = choose(&s.mic, &inputs, &default(Direction::Capture), &["micro", "mic"]);
     s.headset = choose(&s.headset, &outputs, &default_out, &["casque", "headphone", "headset", "écouteur"]);
-    if !outputs.iter().any(|(id, _)| Some(id) == s.cable.as_ref()) {
-        s.cable = outputs.iter().find(|(_, n)| n.starts_with("CABLE Input") || n.starts_with(crate::ears::MIC_NAME)).map(|(id, _)| id.clone());
-    }
+    s.cable = ears::cable(&outputs);
     let mut nvidia = shared.nvidia_mic.lock().unwrap();
     if !inputs.iter().any(|(id, _)| Some(id) == nvidia.as_ref()) {
         *nvidia = None;
@@ -393,9 +403,16 @@ fn session(shared: &Shared) -> Res<()> {
     };
     let cable = cable.as_ref().map(|id| all.get_device(id)).transpose()?;
     let mut cable = cable.as_ref().map(|d| on(d, Sink::open(d))).transpose()?;
+    // Once: if the user then picks another microphone in Windows, it is theirs to choose.
+    static OFFERED: AtomicBool = AtomicBool::new(false);
+    if !cfg!(test) && cable.is_some() && !OFFERED.swap(true, Relaxed) {
+        // Refused, « Velours Micro » can still be chosen by hand.
+        let real = shared.settings.lock().unwrap().mic.clone().unwrap_or_default();
+        let _ = ears::offer_mic(&all, &real);
+    }
     let (mut monitor, mut pc): (Option<Sink>, Option<PcSound>) = (None, None);
 
-    let no_cable = cable.is_none().then(|| "VB-CABLE est introuvable : Discord et OBS ne recevront pas ta voix.".into());
+    let no_cable = cable.is_none().then(|| "« Velours Micro » n'existe pas encore : tes amis ne t'entendent pas.".into());
     shared.error.lock().unwrap().clone_from(&no_cable);
 
     let mut chain = Chain::new(shared.settings.lock().unwrap().voice);
@@ -541,7 +558,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| run(&shared));
             let all = DeviceEnumerator::new().unwrap();
-            let (id, _) = list(&all, Direction::Capture).unwrap().into_iter().find(|(_, n)| n.starts_with("CABLE Output") || n.starts_with(crate::ears::MIC_NAME)).unwrap();
+            let (id, _) = list(&all, Direction::Capture).unwrap().into_iter().find(|(_, n)| n.starts_with("CABLE Output") || n.starts_with(ears::MIC_NAME)).unwrap();
             let mut far_end = Source::open(all.get_device(&id).unwrap().get_iaudioclient().unwrap(), 1).unwrap();
             let mut listen = |what: &str, seconds: usize| {
                 DROPOUTS.store(0, Relaxed);
