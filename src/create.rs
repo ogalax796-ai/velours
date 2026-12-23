@@ -1,8 +1,8 @@
-//! Makes « Velours Micro » and « Velours Audio » on a PC that does not have them yet.
+//! Makes « Velours Audio », the output that the headset effects listen to, on a PC without it.
 //!
-//! A sound driver has to be signed by Microsoft, so Velours fetches the ones of VB-Audio from
-//! their own site, installs them without a question and gives them its names. Their rules allow
-//! it as long as the user can see where they come from: see the settings page.
+//! A sound driver has to be signed by Microsoft, so Velours fetches the one of VB-Audio from
+//! their own site, installs it without a question and gives it its name. Their rules allow it as
+//! long as the user can see where it comes from: see the settings page.
 use crate::ears;
 use crate::engine::{Devices, Res, Shared, list};
 use crate::update::curl;
@@ -23,7 +23,7 @@ pub enum State {
     #[default]
     Nothing,
     Busy(String),
-    /// Installed, but Windows will only show them after a restart.
+    /// Installed, but Windows will only show it after a restart.
     Restart,
     Failed(String),
 }
@@ -33,18 +33,12 @@ struct Pack {
     zip: &'static str,
     setup: &'static str,
 }
-/// VB-Audio keeps every version online, so these addresses stay valid.
-const PACKS: [Pack; 2] = [
-    Pack { name: ears::MIC_NAME, zip: "VBCABLE_Driver_Pack46.zip", setup: "VBCABLE_Setup_x64.exe" },
-    Pack { name: ears::HEADSET_NAME, zip: "VoicemeeterSetup_v1134.zip", setup: "voicemeetersetup.exe" },
-];
+/// VB-Audio keeps every version online, so this address stays valid.
+const PACK: Pack = Pack { name: ears::HEADSET_NAME, zip: "VoicemeeterSetup_v1134.zip", setup: "voicemeetersetup.exe" };
 
-/// The microphone, then the sound of the PC.
-pub fn missing(devices: &Devices) -> [bool; 2] {
+pub fn missing(devices: &Devices) -> bool {
     // Before the first look at the devices, nothing is known.
-    let known = !devices.outputs.is_empty();
-    let cable = ears::cable(&devices.outputs);
-    [known && cable.is_none(), known && ears::landing(&devices.outputs, &cable).is_none()]
+    !devices.outputs.is_empty() && ears::landing(&devices.outputs, &ears::cable(&devices.outputs)).is_none()
 }
 
 fn look() -> Res<Devices> {
@@ -57,7 +51,7 @@ pub fn start(shared: Arc<Shared>) {
     if matches!(*state, State::Busy(_)) {
         return;
     }
-    *state = State::Busy("Je prépare tes appareils Velours…".into());
+    *state = State::Busy("Je prépare « Velours Audio »…".into());
     drop(state);
     std::thread::spawn(move || {
         let _ = wasapi::initialize_mta().ok();
@@ -68,45 +62,37 @@ pub fn start(shared: Arc<Shared>) {
 }
 
 fn make(shared: &Shared) -> Res<State> {
-    let wanted = missing(&look()?);
+    if !missing(&look()?) {
+        return Ok(State::Nothing);
+    }
     // Windows likes to move the sound to a device it has just discovered.
     let all = DeviceEnumerator::new()?;
     let before = ears::BOTH.map(|way| (way, ears::defaults(&all, way)));
-    let mut result = Ok(());
-    for (pack, _) in PACKS.iter().zip(wanted).filter(|(_, wanted)| *wanted) {
-        let say = |text: String| *shared.making.lock().unwrap() = State::Busy(text);
-        say(format!("Je télécharge « {} »…", pack.name));
-        result = fetch(pack).and_then(|setup| {
-            say(format!("Je crée « {} ». Accepte la fenêtre de Windows.", pack.name));
-            // The options its manual gives: install, hidden.
-            run(&setup, "-i -h", "runas").map(drop)
-        });
-        let _ = std::fs::remove_dir_all(folder(pack));
-        if result.is_err() {
-            break;
-        }
-    }
-    let mut left = wanted;
+    let say = |text: String| *shared.making.lock().unwrap() = State::Busy(text);
+    say(format!("Je télécharge « {} »…", PACK.name));
+    let result = fetch(&PACK).and_then(|setup| {
+        say(format!("Je crée « {} ». Accepte la fenêtre de Windows.", PACK.name));
+        // The options its manual gives: install, hidden.
+        run(&setup, "-i -h", "runas").map(drop)
+    });
+    let _ = std::fs::remove_dir_all(folder(&PACK));
+    result?;
     for _ in 0..15 {
-        left = missing(&look()?);
-        if left == [false; 2] || result.is_err() {
-            break;
+        if !missing(&look()?) {
+            std::thread::sleep(Duration::from_secs(2));
+            before.iter().for_each(|(way, ids)| ears::put_back(&all, *way, ids));
+            return Ok(State::Nothing);
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    if left != wanted {
-        std::thread::sleep(Duration::from_secs(2));
-        before.iter().for_each(|(way, ids)| ears::put_back(&all, *way, ids));
-    }
-    result?;
-    Ok(if left == [false; 2] { State::Nothing } else { State::Restart })
+    Ok(State::Restart)
 }
 
 fn folder(pack: &Pack) -> PathBuf {
     std::env::temp_dir().join(format!("{}-installation", pack.name.replace(' ', "-")))
 }
 
-fn system(program: &str) -> Command {
+pub fn system(program: &str) -> Command {
     const NO_WINDOW: u32 = 0x0800_0000;
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let mut c = Command::new(Path::new(&root).join("System32").join(program));
@@ -145,7 +131,7 @@ fn trusted(setup: &Path) -> bool {
 }
 
 /// Runs a program to its end. With the verb `runas`, Windows asks the user first.
-fn run(program: &Path, options: &str, verb: &str) -> Res<u32> {
+pub fn run(program: &Path, options: &str, verb: &str) -> Res<u32> {
     let (program, options, verb) = (HSTRING::from(program), HSTRING::from(options), HSTRING::from(verb));
     // On its own thread: Windows wants this one to be set up differently for COM.
     let ended = std::thread::spawn(move || unsafe {
@@ -168,7 +154,7 @@ fn run(program: &Path, options: &str, verb: &str) -> Res<u32> {
     .map_err(|_| "L'installation s'est arrêtée. Réessaie.")?;
     ended.map_err(|e| {
         if e.code() == ERROR_CANCELLED.to_hresult() {
-            "Windows a besoin de ton accord pour créer tes appareils. Réessaie et choisis « Oui ».".into()
+            "Windows a besoin de ton accord pour l'installation. Réessaie et choisis « Oui ».".into()
         } else {
             e.into()
         }
@@ -184,11 +170,11 @@ mod tests {
         let with = |names: &[&str]| {
             missing(&Devices { outputs: names.iter().map(|n| (n.to_string(), n.to_string())).collect(), ..Default::default() })
         };
-        assert_eq!(with(&[]), [false, false], "nothing is known yet");
-        assert_eq!(with(&["Casque (USB)"]), [true, true]);
-        assert_eq!(with(&["Casque (USB)", "CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable)"]), [false, true]);
-        assert_eq!(with(&["Casque (USB)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]), [true, false]);
-        assert_eq!(with(&["Velours Micro (VB-Audio Virtual Cable)", "Velours Audio (VB-Audio Voicemeeter VAIO)"]), [false, false]);
+        assert!(!with(&[]), "nothing is known yet");
+        assert!(with(&["Casque (USB)"]));
+        assert!(with(&["Casque (USB)", "CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable)"]));
+        assert!(!with(&["Casque (USB)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]));
+        assert!(!with(&["Velours Audio (VB-Audio Voicemeeter VAIO)"]));
     }
 
     #[test]
@@ -200,9 +186,10 @@ mod tests {
 
     /// Everything but the installation itself.
     #[test]
-    #[ignore = "downloads 24 MB from vb-audio.com"]
-    fn live_installers_are_found_and_signed() {
-        for pack in &PACKS {
+    #[ignore = "downloads 22 MB from vb-audio.com"]
+    fn live_installer_is_found_and_signed() {
+        {
+            let pack = &PACK;
             let setup = fetch(pack).unwrap();
             println!("CREATE {} is ready, {} bytes", pack.name, std::fs::metadata(&setup).unwrap().len());
             // One changed byte must be noticed.

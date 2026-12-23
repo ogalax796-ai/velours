@@ -3,6 +3,7 @@
 //! microphone -> voice effects --+--> virtual microphone (Discord, OBS)
 //! PC sound (optional) ----------+
 //! voice, when "M'entendre" is on ---> headset
+use crate::direct::Link;
 use crate::dsp::{Chain, Drift, Ear, Frame, Limiter, Voice};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -86,7 +87,7 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     pub ear_error: Mutex<Option<String>>,
     pub nvidia_error: Mutex<Option<String>>,
-    /// The installation of the virtual devices.
+    /// What is being installed, if anything.
     pub making: Mutex<crate::create::State>,
     /// The microphone made by NVIDIA Broadcast, while it replaces the real one.
     pub nvidia_mic: Mutex<Option<String>>,
@@ -96,6 +97,10 @@ pub struct Shared {
     pub auto_tone: [AtomicU32; 4],
     pub headset_touched: AtomicBool,
     pub rescan: AtomicBool,
+    /// The effects reach the real microphone.
+    pub linked: AtomicBool,
+    /// The installer needs the shared memory for itself.
+    pub no_link: AtomicBool,
     pub quit: AtomicBool,
 }
 
@@ -113,6 +118,8 @@ impl Shared {
             auto_tone: Default::default(),
             headset_touched: AtomicBool::new(false),
             rescan: AtomicBool::new(false),
+            linked: AtomicBool::new(false),
+            no_link: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         }
     }
@@ -403,16 +410,21 @@ fn session(shared: &Shared) -> Res<()> {
     };
     let cable = cable.as_ref().map(|id| all.get_device(id)).transpose()?;
     let mut cable = cable.as_ref().map(|d| on(d, Sink::open(d))).transpose()?;
+    // NVIDIA's microphone listens to the real one: the effects cannot be in both.
+    let direct = || !shared.no_link.load(Relaxed) && shared.nvidia_mic.lock().unwrap().is_none() && opened.0.as_ref().is_some_and(|id| crate::direct::ready(id));
+    let wanted = direct();
+    shared.linked.store(false, Relaxed);
+    let mut link = opened.0.as_ref().filter(|_| wanted).and_then(|id| Link::open(id));
     // Once: if the user then picks another microphone in Windows, it is theirs to choose.
     static OFFERED: AtomicBool = AtomicBool::new(false);
-    if !cfg!(test) && cable.is_some() && !OFFERED.swap(true, Relaxed) {
+    if !cfg!(test) && cable.is_some() && link.is_none() && !OFFERED.swap(true, Relaxed) {
         // Refused, « Velours Micro » can still be chosen by hand.
         let real = shared.settings.lock().unwrap().mic.clone().unwrap_or_default();
         let _ = ears::offer_mic(&all, &real);
     }
     let (mut monitor, mut pc): (Option<Sink>, Option<PcSound>) = (None, None);
 
-    let no_cable = cable.is_none().then(|| "« Velours Micro » n'existe pas encore : tes amis ne t'entendent pas.".into());
+    let no_cable = (cable.is_none() && link.is_none()).then(|| "Tes effets ne sont pas encore dans ton micro : tes amis entendent ta voix normale.".into());
     shared.error.lock().unwrap().clone_from(&no_cable);
 
     let mut chain = Chain::new(shared.settings.lock().unwrap().voice);
@@ -442,6 +454,9 @@ fn session(shared: &Shared) -> Res<()> {
         }
         if shared.rescan.swap(false, Relaxed) {
             scan(shared, &all)?;
+            if direct() != wanted {
+                return Ok(());
+            }
         }
         if let Some(control) = control.as_ref().filter(|_| tick % 4 == 0) {
             control.sync(shared)?;
@@ -450,6 +465,14 @@ fn session(shared: &Shared) -> Res<()> {
 
         voice.clear();
         mic.read(|x| voice.push(x))?;
+        if let Some(link) = &mut link {
+            link.listen(&mut voice);
+            shared.linked.store(link.live(), Relaxed);
+            // A Windows update may have thrown the module out.
+            if tick % 300 == 0 {
+                *shared.error.lock().unwrap() = (!link.live()).then(|| "Tes effets n'arrivent plus dans ton micro. Répare-les dans les Réglages.".into());
+            }
+        }
         if voice.is_empty() {
             continue;
         }
@@ -497,10 +520,13 @@ fn session(shared: &Shared) -> Res<()> {
         } else {
             mix.extend(voice.iter().map(|x| [*x; 2]));
         }
+        mix.iter_mut().enumerate().for_each(|(i, f)| *f = f.map(|x| x * glide(VIRTUAL, i)));
+        limiter.run(&mut mix);
+        shared.peak(VIRTUAL, peak_of(&mix));
+        if let Some(link) = &mut link {
+            link.answer(&mix);
+        }
         if let Some(out) = &mut cable {
-            mix.iter_mut().enumerate().for_each(|(i, f)| *f = f.map(|x| x * glide(VIRTUAL, i)));
-            limiter.run(&mut mix);
-            shared.peak(VIRTUAL, peak_of(&mix));
             out.write(&mix)?;
         }
     }
